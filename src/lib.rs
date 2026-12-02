@@ -373,6 +373,7 @@ if_hyper! {
     #[cfg(feature = "blocking")]
     pub mod blocking;
     mod connect;
+    pub mod connector;
     #[cfg(feature = "cookies")]
     pub mod cookie;
     pub mod dns;
