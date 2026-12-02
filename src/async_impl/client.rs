@@ -2495,6 +2495,11 @@ impl ClientBuilder {
     ///
     /// If configured, the `connect_timeout` will be the outermost layer.
     ///
+    /// A layer's service can also establish a connection itself: read the destination with
+    /// [`Unnameable::uri`](crate::connector::Unnameable::uri) and return
+    /// [`Conn::new`](crate::connector::Conn::new) instead of calling the inner service. See the
+    /// [`connector`](crate::connector) module.
+    ///
     /// Example usage:
     /// ```
     /// use std::time::Duration;
