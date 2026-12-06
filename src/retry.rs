@@ -251,7 +251,7 @@ impl<B> tower::retry::Policy<Req, http::Response<B>, crate::Error> for Policy {
     }
 
     fn clone_request(&mut self, req: &Req) -> Option<Req> {
-        if self.retry_cnt > 0 && !self.scope.applies_to(req) {
+        if !self.scope.applies_to(req) {
             return None;
         }
         if self.retry_cnt >= self.max_retries_per_request {
