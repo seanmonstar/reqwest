@@ -609,7 +609,6 @@ impl ConnectorService {
                 is_proxy: false,
                 tls_info: false,
             })
-            .map_err(Into::into)
     }
 
     async fn connect_with_maybe_proxy(self, dst: Uri, is_proxy: bool) -> Result<Conn, BoxError> {
@@ -1964,7 +1963,7 @@ mod socks {
         dns_mode: DnsResolve,
         resolver: &crate::dns::DynResolver,
         http_connector: &mut crate::connect::HttpConnector,
-    ) -> Result<TcpStream, SocksProxyError> {
+    ) -> Result<TcpStream, BoxError> {
         let https = dst.scheme() == Some(&Scheme::HTTPS);
         let original_host = dst.host().ok_or(SocksProxyError::SocksNoHostInUrl)?;
         let mut host = original_host.to_owned();
@@ -2009,7 +2008,12 @@ mod socks {
                 let mut svc = SocksV4::new(proxy_uri, http_connector);
                 let stream = Service::call(&mut svc, dst_uri)
                     .await
-                    .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
+                    .map_err(|e| {
+                        super::proxy_connect(
+                            proxy.uri(),
+                            Box::new(SocksProxyError::SocksConnect(e.into())),
+                        )
+                    })?;
                 Ok(stream.into_inner())
             }
             Some("socks5") | Some("socks5h") => {
@@ -2021,7 +2025,12 @@ mod socks {
                 };
                 let stream = Service::call(&mut svc, dst_uri)
                     .await
-                    .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
+                    .map_err(|e| {
+                        super::proxy_connect(
+                            proxy.uri(),
+                            Box::new(SocksProxyError::SocksConnect(e.into())),
+                        )
+                    })?;
                 Ok(stream.into_inner())
             }
             _ => unreachable!(),
