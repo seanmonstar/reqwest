@@ -118,7 +118,7 @@ encoding_rs = { version = "0.8", optional = true }
 http-body = "1"
 http-body-util = "0.1.2"
 hyper = { version = "1.1", features = ["http1", "client"] }
-hyper-util = { version = "0.1.21", git = "https://github.com/cfilipescu/hyper-util.git", branch = "feat/tcp-linger", features = ["http1", "client", "client-legacy", "client-legacy-http-connector", "client-proxy", "tokio"] }
+hyper-util = { version = "0.1.22", features = ["http1", "client", "client-legacy", "client-proxy", "tokio"] }
 h2 = { version = "0.4", optional = true }
 log = "0.4.17"
 percent-encoding = "2.3"
@@ -162,7 +162,7 @@ futures-channel = { version = "0.3", optional = true }
 [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dev-dependencies]
 env_logger = "0.10"
 hyper = { version = "1.1.0", default-features = false, features = ["http1", "http2", "client", "server"] }
-hyper-util = { version = "0.1.12", git = "https://github.com/cfilipescu/hyper-util.git", branch = "feat/tcp-linger", features = ["http1", "http2", "client", "client-legacy", "client-legacy-http-connector", "server-auto", "server-graceful", "tokio"] }
+hyper-util = { version = "0.1.22", features = ["http1", "http2", "client", "client-legacy", "server-auto", "server-graceful", "tokio"] }
 serde = { version = "1.0", features = ["derive"] }
 flate2 = "1.0.13"
 brotli_crate = { package = "brotli", version = "8" }
@@ -285,6 +285,3 @@ required-features = ["deflate", "stream"]
 name = "multipart"
 path = "tests/multipart.rs"
 required-features = ["multipart"]
-
-[patch.crates-io]
-hyper-util = { git = "https://github.com/cfilipescu/hyper-util.git", branch = "feat/tcp-linger" }
