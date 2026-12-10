@@ -710,6 +710,20 @@ impl ClientBuilder {
         self.with_inner(move |inner| inner.tcp_nodelay(enabled))
     }
 
+    /// Configure `SO_LINGER` on TCP connections.
+    ///
+    /// `None` uses the socket default. Zero resets the connection on close and
+    /// discards unsent data. A nonzero duration can delay close while pending
+    /// data is sent.
+    ///
+    /// It does not apply to Unix sockets, Windows named pipes, or HTTP/3.
+    pub fn tcp_linger<D>(self, val: D) -> ClientBuilder
+    where
+        D: Into<Option<Duration>>,
+    {
+        self.with_inner(move |inner| inner.tcp_linger(val))
+    }
+
     /// Bind to a local IP Address.
     ///
     /// # Example
