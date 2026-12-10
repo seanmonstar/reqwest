@@ -1734,15 +1734,13 @@ impl ClientBuilder {
         self
     }
 
-    /// Set the linger duration for TCP sockets with `SO_LINGER`.
+    /// Configure `SO_LINGER` on TCP connections.
     ///
-    /// Defaults to `None`, leaving the socket's linger option unchanged.
-    /// A zero duration resets the connection on close and discards unsent data.
-    /// A nonzero duration may block socket closure while pending data is sent.
-    /// This option does not close active requests or disable connection pooling.
+    /// `None` uses the socket default. Zero resets the connection on close and
+    /// discards unsent data. A nonzero duration can delay close while pending
+    /// data is sent.
+    ///
     /// It does not apply to Unix sockets, Windows named pipes, or HTTP/3.
-    /// If the platform rejects the option, a warning is logged and the
-    /// connection attempt continues.
     pub fn tcp_linger<D>(mut self, val: D) -> ClientBuilder
     where
         D: Into<Option<Duration>>,
