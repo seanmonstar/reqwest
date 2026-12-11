@@ -1391,6 +1391,74 @@ pub(crate) trait AsyncConn:
 
 impl<T: Read + Write + Connection + Send + Sync + Unpin + 'static> AsyncConn for T {}
 
+pin_project! {
+    /// A connection a connector layer established itself, returned by [`Conn::new`].
+    pub(crate) struct CustomConn<T> {
+        #[pin]
+        inner: hyper_util::rt::TokioIo<T>,
+        negotiated_h2: bool,
+    }
+}
+
+impl<T> Connection for CustomConn<T> {
+    fn connected(&self) -> Connected {
+        let connected = Connected::new();
+        if self.negotiated_h2 {
+            connected.negotiated_h2()
+        } else {
+            connected
+        }
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> Read for CustomConn<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Read::poll_read(self.project().inner, cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> Write for CustomConn<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, io::Error>> {
+        Write::poll_write(self.project().inner, cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<Result<usize, io::Error>> {
+        Write::poll_write_vectored(self.project().inner, cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        Write::is_write_vectored(&self.inner)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        Write::poll_flush(self.project().inner, cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        Write::poll_shutdown(self.project().inner, cx)
+    }
+}
+
+// The layer did its own TLS, if any, so reqwest has nothing to report.
+#[cfg(feature = "__tls")]
+impl<T> TlsInfoFactory for CustomConn<T> {
+    fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+        None
+    }
+}
+
 #[cfg(feature = "__tls")]
 trait AsyncConnWithInfo: AsyncConn + TlsInfoFactory {}
 #[cfg(not(feature = "__tls"))]
@@ -1405,8 +1473,17 @@ type BoxConn = Box<dyn AsyncConnWithInfo>;
 
 pub(crate) mod sealed {
     use super::*;
+    /// The request a [`connector_layer`](crate::ClientBuilder::connector_layer) service receives:
+    /// the destination to connect to.
     #[derive(Debug)]
     pub struct Unnameable(pub(super) Uri);
+
+    impl Unnameable {
+        /// The destination to connect to.
+        pub fn uri(&self) -> &Uri {
+            &self.0
+        }
+    }
 
     pin_project! {
         /// Note: the `is_proxy` member means *is plain text HTTP proxy*.
@@ -1420,6 +1497,43 @@ pub(crate) mod sealed {
             pub(super) is_proxy: bool,
             // Only needed for __tls, but #[cfg()] on fields breaks pin_project!
             pub(super) tls_info: bool,
+        }
+    }
+
+    impl Conn {
+        /// A connection a [`connector_layer`](crate::ClientBuilder::connector_layer) service
+        /// established itself, instead of calling the inner service.
+        ///
+        /// reqwest uses `io` as it is: it sets no TCP options, applies no proxy, and does no TLS.
+        /// For an `https` destination, `io` must already be the TLS stream. Use
+        /// [`Conn::new_h2`] if its handshake negotiated HTTP/2 with ALPN.
+        pub fn new<T>(io: T) -> Conn
+        where
+            T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
+        {
+            Conn::custom(io, false)
+        }
+
+        /// Like [`Conn::new`], for a connection whose TLS handshake negotiated HTTP/2 with ALPN.
+        pub fn new_h2<T>(io: T) -> Conn
+        where
+            T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
+        {
+            Conn::custom(io, true)
+        }
+
+        fn custom<T>(io: T, negotiated_h2: bool) -> Conn
+        where
+            T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
+        {
+            Conn {
+                inner: Box::new(super::CustomConn {
+                    inner: hyper_util::rt::TokioIo::new(io),
+                    negotiated_h2,
+                }),
+                is_proxy: false,
+                tls_info: false,
+            }
         }
     }
 
