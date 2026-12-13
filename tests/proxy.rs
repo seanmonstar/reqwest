@@ -350,6 +350,78 @@ async fn tunnel_detects_auth_required() {
     );
 }
 
+#[cfg(feature = "socks")]
+#[tokio::test]
+async fn socks_proxy_connect_error_includes_proxy_endpoint() {
+    // The SOCKS proxy listens on a closed port, so the TCP connect itself
+    // fails. The error should still identify the proxy endpoint, just like
+    // the HTTP proxy path does since #3144.
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("socks5://127.0.0.1:1").unwrap())
+        .build()
+        .unwrap();
+
+    let destination = "http://127.0.0.1:9/";
+    let err = client
+        .get(destination)
+        .send()
+        .await
+        .expect_err("connecting to the unreachable SOCKS proxy should fail");
+
+    assert!(err.is_connect(), "expected a connect error, got: {err:?}");
+    assert_eq!(err.url().unwrap().as_str(), destination);
+    assert_eq!(err.proxy_url().unwrap().as_str(), "socks5://127.0.0.1:1");
+
+    let causes = support::error::inspect(err);
+    let expected = [
+        "failed to connect to proxy (socks5://127.0.0.1:1)",
+        "error connecting to socks proxy",
+    ];
+    assert!(
+        causes.windows(expected.len()).any(|pair| pair == expected),
+        "{causes:?}"
+    );
+}
+
+#[cfg(feature = "socks")]
+#[tokio::test]
+async fn socks4_proxy_connect_error_includes_proxy_endpoint() {
+    // Same gap as above, through the SOCKS4 service instead of SOCKS5.
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("socks4://127.0.0.1:1").unwrap())
+        .build()
+        .unwrap();
+
+    let destination = "http://127.0.0.1:9/";
+    let err = client
+        .get(destination)
+        .send()
+        .await
+        .expect_err("connecting to the unreachable SOCKS proxy should fail");
+
+    assert!(err.is_connect(), "expected a connect error, got: {err:?}");
+    assert_eq!(err.proxy_url().unwrap().as_str(), "socks4://127.0.0.1:1");
+}
+
+#[cfg(feature = "socks")]
+#[tokio::test]
+async fn socks_proxy_connect_error_redacts_credentials() {
+    // Credentials in the proxy URL must not leak into the reported endpoint.
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("socks5://Aladdin:open%20sesame@127.0.0.1:1").unwrap())
+        .build()
+        .unwrap();
+
+    let destination = "http://127.0.0.1:9/";
+    let err = client
+        .get(destination)
+        .send()
+        .await
+        .expect_err("connecting to the unreachable SOCKS proxy should fail");
+
+    assert_eq!(err.proxy_url().unwrap().as_str(), "socks5://127.0.0.1:1");
+}
+
 #[cfg(feature = "__tls")]
 #[tokio::test]
 async fn tunnel_includes_proxy_auth() {

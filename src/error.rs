@@ -172,7 +172,7 @@ impl Error {
     }
 
     #[cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))]
-    /// Returns the proxy endpoint if establishing the connection to an HTTP proxy failed.
+    /// Returns the proxy endpoint if establishing the connection to a proxy failed.
     ///
     /// Unlike [`Error::url`], this identifies the proxy rather than the request destination.
     /// Proxy credentials are redacted.
