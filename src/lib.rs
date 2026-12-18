@@ -385,6 +385,8 @@ if_hyper! {
 
     #[cfg(docsrs)]
     pub use connect::uds::UnixSocketProvider;
+    #[cfg(target_os = "windows")]
+    pub use connect::windows_named_pipe::NamedPipeVerification;
 }
 
 if_wasm! {

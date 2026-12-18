@@ -28,6 +28,8 @@ use std::time::Duration;
 use self::native_tls_conn::NativeTlsConn;
 #[cfg(feature = "__rustls")]
 use self::rustls_tls_conn::RustlsTlsConn;
+#[cfg(target_os = "windows")]
+use self::windows_named_pipe::NamedPipeVerification;
 use crate::dns::DynResolver;
 use crate::error::{cast_to_internal_error, BoxError};
 use crate::proxy::{Intercepted, Matcher as ProxyMatcher};
@@ -86,6 +88,8 @@ pub(crate) struct ConnectorBuilder {
     unix_socket: Option<Arc<std::path::Path>>,
     #[cfg(target_os = "windows")]
     windows_named_pipe: Option<Arc<std::ffi::OsStr>>,
+    #[cfg(target_os = "windows")]
+    windows_named_pipe_verification: Option<Arc<dyn NamedPipeVerification>>,
 }
 
 impl ConnectorBuilder {
@@ -109,6 +113,8 @@ where {
             unix_socket: self.unix_socket,
             #[cfg(target_os = "windows")]
             windows_named_pipe: self.windows_named_pipe,
+            #[cfg(target_os = "windows")]
+            windows_named_pipe_verification: self.windows_named_pipe_verification,
         };
 
         if layers.is_empty() {
@@ -210,6 +216,8 @@ where {
             unix_socket: None,
             #[cfg(target_os = "windows")]
             windows_named_pipe: None,
+            #[cfg(target_os = "windows")]
+            windows_named_pipe_verification: None,
         }
     }
 
@@ -323,6 +331,8 @@ where {
             unix_socket: None,
             #[cfg(target_os = "windows")]
             windows_named_pipe: None,
+            #[cfg(target_os = "windows")]
+            windows_named_pipe_verification: None,
         }
     }
 
@@ -398,6 +408,8 @@ where {
             unix_socket: None,
             #[cfg(target_os = "windows")]
             windows_named_pipe: None,
+            #[cfg(target_os = "windows")]
+            windows_named_pipe_verification: None,
         }
     }
 
@@ -479,6 +491,14 @@ where {
     pub(crate) fn set_windows_named_pipe(&mut self, pipe: Option<Arc<std::ffi::OsStr>>) {
         self.windows_named_pipe = pipe;
     }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn set_windows_named_pipe_verification(
+        &mut self,
+        verification: Option<Arc<dyn NamedPipeVerification>>,
+    ) {
+        self.windows_named_pipe_verification = verification;
+    }
 }
 
 #[allow(missing_debug_implementations)]
@@ -505,6 +525,8 @@ pub(crate) struct ConnectorService {
     unix_socket: Option<Arc<std::path::Path>>,
     #[cfg(target_os = "windows")]
     windows_named_pipe: Option<Arc<std::ffi::OsStr>>,
+    #[cfg(target_os = "windows")]
+    windows_named_pipe_verification: Option<Arc<dyn NamedPipeVerification>>,
 }
 
 #[derive(Clone)]
@@ -723,9 +745,17 @@ impl ConnectorService {
                 .as_ref()
                 .expect("connect local must have pipe path")
                 .clone();
+            let verification = self.windows_named_pipe_verification.clone();
             tower::service_fn(move |_| {
                 let pipe = pipe.clone();
-                async move { ClientOptions::new().open(pipe).map(TokioIo::new) }
+                let verification = verification.clone();
+                async move {
+                    let pipe = ClientOptions::new().open(pipe)?;
+                    if let Some(verification) = verification.as_ref() {
+                        verification.verify(&pipe)?;
+                    }
+                    Ok::<_, BoxError>(TokioIo::new(pipe))
+                }
             })
         };
         let is_proxy = false;
@@ -1522,6 +1552,7 @@ pub(crate) mod uds {
 #[cfg(target_os = "windows")]
 pub(crate) mod windows_named_pipe {
     use std::ffi::OsStr;
+    use tokio::net::windows::named_pipe::NamedPipeClient;
     /// A provider for Windows Named Pipe paths.
     ///
     /// This trait is sealed. This allows us to expand support in the future
@@ -1556,6 +1587,39 @@ pub(crate) mod windows_named_pipe {
         std::ffi::OsString,
         &'_ OsStr,
     ];
+
+    /// Inspect a named pipe connection before it is used.
+    ///
+    /// A `NamedPipeVerification` is invoked with the connected pipe each time
+    /// the connector establishes a connection, before any request bytes are
+    /// written to it. Returning `Err` rejects the connection.
+    ///
+    /// This is useful to guard against an imposter server squatting the pipe
+    /// name, the implementation can verify the process that owns the other end
+    /// of the pipe (for example via `GetNamedPipeServerProcessId`) before any
+    /// application data is sent.
+    pub trait NamedPipeVerification: Send + Sync + 'static {
+        /// Verify the connected pipe.
+        ///
+        /// Return `Ok(())` to accept the connection, or an error to reject it.
+        fn verify(
+            &self,
+            pipe: &NamedPipeClient,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    }
+
+    impl<F, E> NamedPipeVerification for F
+    where
+        F: Fn(&NamedPipeClient) -> Result<(), E> + Send + Sync + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        fn verify(
+            &self,
+            pipe: &NamedPipeClient,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            (self)(pipe).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+        }
+    }
 }
 
 pub(crate) type Connecting = Pin<Box<dyn Future<Output = Result<Conn, BoxError>> + Send>>;

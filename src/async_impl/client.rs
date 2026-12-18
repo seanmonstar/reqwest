@@ -20,6 +20,8 @@ use crate::config::{RequestConfig, TotalTimeout};
 #[cfg(unix)]
 use crate::connect::uds::UnixSocketProvider;
 #[cfg(target_os = "windows")]
+use crate::connect::windows_named_pipe::NamedPipeVerification;
+#[cfg(target_os = "windows")]
 use crate::connect::windows_named_pipe::WindowsNamedPipeProvider;
 use crate::connect::{
     sealed::{Conn, Unnameable},
@@ -273,6 +275,8 @@ struct Config {
     unix_socket: Option<Arc<std::path::Path>>,
     #[cfg(target_os = "windows")]
     windows_named_pipe: Option<Arc<std::ffi::OsStr>>,
+    #[cfg(target_os = "windows")]
+    windows_named_pipe_verification: Option<Arc<dyn NamedPipeVerification>>,
 }
 
 impl Default for ClientBuilder {
@@ -404,6 +408,8 @@ impl ClientBuilder {
                 unix_socket: None,
                 #[cfg(target_os = "windows")]
                 windows_named_pipe: None,
+                #[cfg(target_os = "windows")]
+                windows_named_pipe_verification: None,
             },
         }
     }
@@ -954,6 +960,9 @@ impl ClientBuilder {
         connector_builder.set_unix_socket(config.unix_socket);
         #[cfg(target_os = "windows")]
         connector_builder.set_windows_named_pipe(config.windows_named_pipe.clone());
+        #[cfg(target_os = "windows")]
+        connector_builder
+            .set_windows_named_pipe_verification(config.windows_named_pipe_verification.clone());
 
         let mut builder =
             hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new());
@@ -1910,6 +1919,34 @@ impl ClientBuilder {
             pipe.reqwest_windows_named_pipe_path(crate::connect::windows_named_pipe::Internal)
                 .into(),
         );
+        self
+    }
+
+    /// Set a verification hook that run on every named pipe connection.
+    ///
+    /// The hook receives the connected pipe each time the connector establishes
+    /// a connection, before any request bytes are written to it. If the hook
+    /// returns `Err`, the connection is rejected.
+    ///
+    /// This does not change how the pipe is opened, it only inspects it after
+    /// the connection is established, and is meant to be combined with
+    /// `ClientBuilder::windows_named_pipe`. A typical use is to check that the
+    /// process owning the other end of the pipe is the expected server, so an
+    /// imposter squatting the pipe name is rejected before any application data
+    /// (such as an API key) is sent.
+    ///
+    /// `NamedPipeVerification` is implemented for every suitable
+    /// closure, so either a closure or a named type can be supplied.
+    ///
+    /// This option only takes effect when `ClientBuilder::windows_named_pipe`
+    /// is also set. Like that option, it is not compatible with the TCP or
+    /// Proxy options.
+    #[cfg(target_os = "windows")]
+    pub fn windows_named_pipe_verification(
+        mut self,
+        verification: impl NamedPipeVerification,
+    ) -> ClientBuilder {
+        self.config.windows_named_pipe_verification = Some(Arc::new(verification));
         self
     }
 
