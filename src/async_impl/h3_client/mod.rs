@@ -32,7 +32,11 @@ impl H3Client {
         }
     }
 
-    async fn get_pooled_client(&mut self, key: Key) -> Result<PoolClient, BoxError> {
+    async fn get_pooled_client(
+        &mut self,
+        key: Key,
+        allow_0rtt: bool,
+    ) -> Result<PoolClient, BoxError> {
         if let Some(client) = self.pool.try_pool(&key) {
             trace!("getting client from pool with key {key:?}");
             return Ok(client);
@@ -54,9 +58,11 @@ impl H3Client {
             pool::Connecting::Acquired(lock) => lock,
         };
         trace!("connecting to {key:?}...");
-        let (driver, tx) = self.connector.connect(dest).await?;
+        let (driver, tx, zero_rtt_accepted) = self.connector.connect(dest, allow_0rtt).await?;
         trace!("saving new pooled connection to {key:?}");
-        Ok(self.pool.new_connection(lock, driver, tx))
+        Ok(self
+            .pool
+            .new_connection(lock, driver, tx, zero_rtt_accepted))
     }
 
     async fn send_request(
@@ -64,14 +70,62 @@ impl H3Client {
         key: Key,
         req: Request<Body>,
     ) -> Result<Response<ResponseBody>, Error> {
-        let mut pooled = match self.get_pooled_client(key).await {
+        // RFC 8470: only send safe methods as replayable 0-RTT early data, and only when the
+        // body can be cloned in case the server rejects early data and we retry over 1-RTT.
+        let retry_req = if req.method().is_safe() {
+            req.body().try_clone().map(|body| {
+                let mut cloned = Request::new(body);
+                *cloned.method_mut() = req.method().clone();
+                *cloned.uri_mut() = req.uri().clone();
+                *cloned.version_mut() = req.version();
+                *cloned.headers_mut() = req.headers().clone();
+                cloned
+            })
+        } else {
+            None
+        };
+        let allow_0rtt = retry_req.is_some();
+
+        let mut pooled = match self.get_pooled_client(key.clone(), allow_0rtt).await {
             Ok(client) => client,
             Err(e) => return Err(error::request(e)),
         };
-        pooled
-            .send_request(req)
-            .await
-            .map_err(|e| Error::new(Kind::Request, Some(e)))
+
+        // Ensure unsafe or non-replayable requests never ride on an unconfirmed 0-RTT connection.
+        if !allow_0rtt {
+            if let Some(false) = pooled.zero_rtt_accepted().await {
+                self.pool.remove_if_id(&key, pooled.id());
+                pooled = match self.get_pooled_client(key.clone(), false).await {
+                    Ok(client) => client,
+                    Err(e) => return Err(error::request(e)),
+                };
+                let _ = pooled.zero_rtt_accepted().await;
+            }
+        }
+
+        match pooled.send_request(req).await {
+            Ok(resp) => Ok(resp),
+            Err(err) => {
+                if let Some(retry) = retry_req {
+                    if is_zero_rtt_rejection(&err)
+                        && pooled.zero_rtt_accepted().await == Some(false)
+                    {
+                        trace!("HTTP/3 0-RTT rejected for {key:?}; retrying over 1-RTT");
+                        self.pool.remove_if_id(&key, pooled.id());
+                        let mut pooled = match self.get_pooled_client(key, false).await {
+                            Ok(client) => client,
+                            Err(e) => return Err(error::request(e)),
+                        };
+                        let _ = pooled.zero_rtt_accepted().await;
+                        return pooled
+                            .send_request(retry)
+                            .await
+                            .map_err(|e| Error::new(Kind::Request, Some(e)));
+                    }
+                }
+                Err(Error::new(Kind::Request, Some(err)))
+            }
+        }
     }
 
     pub fn request(&self, mut req: Request<Body>) -> H3ResponseFuture {
@@ -101,6 +155,14 @@ impl Service<Request<Body>> for H3Client {
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         self.request(req)
     }
+}
+
+fn is_zero_rtt_rejection(err: &BoxError) -> bool {
+    // h3 0.0.8 marks StreamError::{Undefined, ConnectionError} as non_exhaustive tuple variants,
+    // which prevents downstream crates from matching them directly.
+    let msg = err.to_string();
+    msg.contains("0-RTT rejected")
+        || (msg.contains("Local error:") && msg.contains("H3_CLOSED_CRITICAL_STREAM"))
 }
 
 pub(crate) struct H3ResponseFuture {
