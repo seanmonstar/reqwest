@@ -510,6 +510,10 @@ const PATH_ENCODE_SET: &AsciiSet = &FRAGMENT_ENCODE_SET.add(b'#').add(b'?').add(
 
 const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &PATH_ENCODE_SET.add(b'/').add(b'%');
 
+// Only escape these in unquoted name* values so they don't trigger
+// extended encoding for names that can stay quoted.
+const EXTENDED_NAME_DELIMITERS: &AsciiSet = &percent_encoding::CONTROLS.add(b';').add(b'\\');
+
 // https://tools.ietf.org/html/rfc8187#section-3.2.1
 const ATTR_CHAR_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'!')
@@ -540,13 +544,16 @@ impl PercentEncoding {
             Cow::Borrowed(value) => {
                 // nothing has been percent encoded
                 buf.extend_from_slice(b"name=\"");
-                buf.extend_from_slice(value.as_bytes());
+                write_quoted_value(&mut buf, value);
                 buf.extend_from_slice(b"\"");
             }
             Cow::Owned(value) => {
                 // something has been percent encoded
                 buf.extend_from_slice(b"name*=utf-8''");
-                buf.extend_from_slice(value.as_bytes());
+                for chunk in percent_encoding::utf8_percent_encode(&value, EXTENDED_NAME_DELIMITERS)
+                {
+                    buf.extend_from_slice(chunk.as_bytes());
+                }
             }
         }
 
@@ -554,12 +561,7 @@ impl PercentEncoding {
         // See https://github.com/seanmonstar/reqwest/issues/419.
         if let Some(filename) = &field.file_name {
             buf.extend_from_slice(b"; filename=\"");
-            let legal_filename = filename
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\r', "\\\r")
-                .replace('\n', "\\\n");
-            buf.extend_from_slice(legal_filename.as_bytes());
+            write_quoted_value(&mut buf, filename);
             buf.extend_from_slice(b"\"");
         }
 
@@ -584,6 +586,17 @@ impl PercentEncoding {
             Self::PathSegment => percent_encode(value, PATH_SEGMENT_ENCODE_SET).into(),
             Self::AttrChar => percent_encode(value, ATTR_CHAR_ENCODE_SET).into(),
             Self::NoOp => value.into(),
+        }
+    }
+}
+
+fn write_quoted_value(buf: &mut Vec<u8>, value: &str) {
+    for byte in value.bytes() {
+        match byte {
+            b'\\' | b'"' => buf.extend_from_slice(&[b'\\', byte]),
+            b'\r' => buf.extend_from_slice(b"%0D"),
+            b'\n' => buf.extend_from_slice(b"%0A"),
+            _ => buf.push(byte),
         }
     }
 }
@@ -749,6 +762,41 @@ mod tests {
         assert_eq!(
             PercentEncoding::AttrChar.encode_headers(name, &field.meta),
             &b"Content-Disposition: form-data; name*=utf-8''start%25%27%22%0D%0A%C3%9Fend"[..]
+        );
+    }
+
+    #[test]
+    fn header_name_delimiters() {
+        let encoding = Form::new().inner.percent_encoding;
+        assert_eq!(
+            encoding.encode_headers("user_meta_ ;name=role;filename=hook.sh", &Part::text("").meta),
+            &b"Content-Disposition: form-data; name*=utf-8''user_meta_%20%3Bname=role%3Bfilename=hook.sh"[..]
+        );
+
+        let field = Part::text("").file_name("report.txt");
+        assert_eq!(
+            encoding.encode_headers("field\\", &field.meta),
+            &br#"Content-Disposition: form-data; name="field\\"; filename="report.txt""#[..]
+        );
+
+        let field = Part::text("");
+        assert_eq!(
+            encoding.encode_headers("foo;bar", &field.meta),
+            &br#"Content-Disposition: form-data; name="foo;bar""#[..]
+        );
+        assert_eq!(
+            encoding.encode_headers("foo/bar;baz\\", &field.meta),
+            &b"Content-Disposition: form-data; name*=utf-8''foo%2Fbar%3Bbaz%5C"[..]
+        );
+    }
+
+    #[test]
+    fn header_quoted_values() {
+        let value = "a b\\\"\r\n\\";
+        let field = Part::text("").file_name(value);
+        assert_eq!(
+            PercentEncoding::NoOp.encode_headers(value, &field.meta),
+            &br#"Content-Disposition: form-data; name="a b\\\"%0D%0A\\"; filename="a b\\\"%0D%0A\\""#[..]
         );
     }
 }
