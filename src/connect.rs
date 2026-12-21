@@ -111,17 +111,6 @@ where {
             windows_named_pipe: self.windows_named_pipe,
         };
 
-        #[cfg(unix)]
-        if base_service.unix_socket.is_some() && !base_service.proxies.is_empty() {
-            base_service.proxies = Default::default();
-            log::trace!("unix_socket() set, proxies are ignored");
-        }
-        #[cfg(target_os = "windows")]
-        if base_service.windows_named_pipe.is_some() && !base_service.proxies.is_empty() {
-            base_service.proxies = Default::default();
-            log::trace!("windows_named_pipe() set, proxies are ignored");
-        }
-
         if layers.is_empty() {
             // we have no user-provided layers, only use concrete types
             base_service.simple_timeout = self.timeout;

@@ -417,7 +417,13 @@ impl ClientBuilder {
     /// This method fails if a TLS backend cannot be initialized, or the resolver
     /// cannot load the system configuration.
     pub fn build(self) -> crate::Result<Client> {
-        let config = self.config;
+        // Local transports bypass proxies. Disable them before the client and
+        // connector share the proxy list so requests also skip proxy headers.
+        let config = if self.config.uses_local_transport() {
+            self.no_proxy().config
+        } else {
+            self.config
+        };
 
         if let Some(err) = config.error {
             return Err(err);
@@ -2847,6 +2853,17 @@ impl fmt::Debug for ClientBuilder {
 }
 
 impl Config {
+    fn uses_local_transport(&self) -> bool {
+        #[cfg(unix)]
+        return self.unix_socket.is_some();
+
+        #[cfg(target_os = "windows")]
+        return self.windows_named_pipe.is_some();
+
+        #[cfg(not(any(unix, target_os = "windows")))]
+        false
+    }
+
     fn fmt_fields(&self, f: &mut fmt::DebugStruct<'_, '_>) {
         // Instead of deriving Debug, only print fields when their output
         // would provide relevant or interesting data.
