@@ -10,7 +10,10 @@
 //!
 //! The default retry behavior of a `Client` is to only retry requests where an
 //! error or low-level protocol NACK is encountered that is known to be safe to
-//! retry. Note however that providing a specific retry policy will override
+//! retry.
+//! HTTP/3 connection timeouts are retried only for idempotent methods
+//! with replayable bodies.
+//! Providing a specific retry policy will override
 //! the default, and you will need to explicitly include that behavior.
 //!
 //! All policies default to including a retry budget that permits 20% extra
@@ -270,37 +273,39 @@ impl<B> tower::retry::Policy<Req, http::Response<B>, crate::Error> for Policy {
     }
 }
 
-fn is_retryable_error(err: &crate::Error) -> bool {
+fn is_retryable_error(err: &crate::Error, method: &http::Method) -> bool {
     use std::error::Error as _;
 
-    // pop the reqwest::Error
-    let err = if let Some(err) = err.source() {
-        err
-    } else {
-        return false;
-    };
-    // pop the legacy::Error
-    let err = if let Some(err) = err.source() {
-        err
-    } else {
+    #[cfg(not(feature = "http3"))]
+    let _ = method;
+
+    let Some(err) = err.source() else {
         return false;
     };
 
     #[cfg(not(any(feature = "http3", feature = "http2")))]
-    let _err = err;
+    let _ = err;
 
+    // H3Client wraps h3 errors directly, without hyper-util or hyper.
     #[cfg(feature = "http3")]
-    if let Some(cause) = err.source() {
-        if let Some(err) = cause.downcast_ref::<h3::error::ConnectionError>() {
-            log::trace!("determining if HTTP/3 error {err} can be retried");
-            // TODO: Does h3 provide an API for checking the error?
-            return err.to_string().as_str() == "timeout";
+    {
+        use h3::error::{ConnectionError, StreamError};
+
+        let connection = match err.downcast_ref::<StreamError>() {
+            Some(StreamError::ConnectionError { 0: err, .. }) => Some(err),
+            _ => err.downcast_ref::<ConnectionError>(),
+        };
+        if matches!(connection, Some(ConnectionError::Timeout { .. })) {
+            // The server may have processed the request before the timeout.
+            return method.is_idempotent();
         }
     }
 
+    // HTTP/2 errors are wrapped by hyper-util and hyper.
     #[cfg(feature = "http2")]
-    if let Some(cause) = err.source() {
-        if let Some(err) = cause.downcast_ref::<h2::Error>() {
+    {
+        let cause = err.source().and_then(|err| err.source());
+        if let Some(err) = cause.and_then(|err| err.downcast_ref::<h2::Error>()) {
             // They sent us a graceful shutdown, try with a new connection!
             if err.is_go_away() && err.is_remote() && err.reason() == Some(h2::Reason::NO_ERROR) {
                 return true;
@@ -439,7 +444,7 @@ mod classify {
             self.1
                 .as_ref()
                 .err()
-                .map(|&e| super::is_retryable_error(e))
+                .map(|&e| super::is_retryable_error(e, self.method()))
                 .unwrap_or(false)
         }
     }
