@@ -2397,6 +2397,9 @@ impl ClientBuilder {
     /// Whether to send data on the first flight ("early data") in TLS 1.3 handshakes
     /// for HTTP/3 connections.
     ///
+    /// Only safe HTTP methods (RFC 8470) with replayable bodies are sent as 0-RTT early data,
+    /// and rejected early-data requests are automatically retried over a full 1-RTT handshake.
+    ///
     /// The default is false.
     #[cfg(feature = "http3")]
     #[cfg_attr(docsrs, doc(cfg(all(reqwest_unstable, feature = "http3",))))]

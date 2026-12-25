@@ -586,3 +586,266 @@ async fn http3_request_stream_error() {
         .unwrap();
     assert!(err.is_body());
 }
+
+#[cfg(feature = "http3")]
+fn make_h3_server_config(max_early_data_size: u32) -> quinn::ServerConfig {
+    use quinn::crypto::rustls::QuicServerConfig;
+    use std::sync::Arc;
+
+    let cert = std::fs::read("tests/support/server.cert").unwrap().into();
+    let key = std::fs::read("tests/support/server.key")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .unwrap();
+    tls_config.max_early_data_size = max_early_data_size;
+    tls_config.alpn_protocols = vec![b"h3".into()];
+
+    quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls_config).unwrap()))
+}
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn http3_tls_early_data_0rtt_accepted_end_to_end() {
+    let server = server::Http3::new().build(|req| async move {
+        let mut res = http::Response::default();
+        *res.body_mut() = reqwest::Body::from(req.uri().path().to_string());
+        res
+    });
+    let url_1 = format!("https://{}/first", server.addr());
+    let url_2 = format!("https://{}/second", server.addr());
+    let url_post = format!("https://{}/post", server.addr());
+
+    let client = reqwest::Client::builder()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .tls_early_data(true)
+        .pool_idle_timeout(std::time::Duration::from_millis(50))
+        .build()
+        .expect("client builder");
+
+    let r1 = client
+        .get(&url_1)
+        .version(http::Version::HTTP_3)
+        .send()
+        .await
+        .expect("warmup GET");
+    assert_eq!(r1.status(), reqwest::StatusCode::OK);
+    assert_eq!(r1.text().await.unwrap(), "/first");
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let r2 = client
+        .get(&url_2)
+        .version(http::Version::HTTP_3)
+        .send()
+        .await
+        .expect("resumed 0-RTT GET");
+    assert_eq!(r2.status(), reqwest::StatusCode::OK);
+    assert_eq!(r2.text().await.unwrap(), "/second");
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let r_post = client
+        .post(&url_post)
+        .version(http::Version::HTTP_3)
+        .body("payload")
+        .send()
+        .await
+        .expect("resumed POST (1-RTT)");
+    assert_eq!(r_post.status(), reqwest::StatusCode::OK);
+    assert_eq!(r_post.text().await.unwrap(), "/post");
+}
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn http3_tls_early_data_sends_0rtt_only_for_safe_methods() {
+    let endpoint =
+        quinn::Endpoint::server(make_h3_server_config(u32::MAX), "[::1]:0".parse().unwrap())
+            .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    let srv = tokio::spawn(async move {
+        // Conn 0: full 1-RTT warmup via h3 so client gets a TLS NewSessionTicket.
+        let accepted = endpoint.accept().await.unwrap();
+        let conn = accepted.await.unwrap();
+        let warmup_task = tokio::spawn(async move {
+            let mut h3_conn: h3::server::Connection<_, bytes::Bytes> =
+                h3::server::Connection::new(h3_quinn::Connection::new(conn))
+                    .await
+                    .unwrap();
+            while let Ok(Some(resolver)) = h3_conn.accept().await {
+                let (_req, stream) = resolver.resolve_request().await.unwrap();
+                let (mut send, _recv) = stream.split();
+                send.send_response(http::Response::default()).await.unwrap();
+                send.finish().await.unwrap();
+            }
+        });
+
+        // Conns 1 & 2: inspect raw quinn RecvStream::is_0rtt() on the first incoming bidi stream.
+        // Wait for the handshake to complete before closing so 0-RTT is not spuriously rejected.
+        for _ in 0..2 {
+            let accepted = endpoint.accept().await.unwrap();
+            let (conn, established) = accepted.accept().unwrap().into_0rtt().unwrap();
+            let (_send, recv) = conn.accept_bi().await.unwrap();
+            let is_0rtt = recv.is_0rtt();
+            let _ = established.await;
+            tx.send(is_0rtt).unwrap();
+            conn.close(0u32.into(), b"done");
+        }
+        warmup_task.abort();
+    });
+
+    let client = reqwest::Client::builder()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .tls_early_data(true)
+        .http3_max_idle_timeout(std::time::Duration::from_secs(2))
+        .pool_idle_timeout(std::time::Duration::from_millis(50))
+        .build()
+        .expect("client builder");
+
+    // 1. Warmup GET establishes session ticket.
+    let warmup = client
+        .get(format!("https://{addr}/warmup"))
+        .version(http::Version::HTTP_3)
+        .send()
+        .await
+        .expect("warmup");
+    assert_eq!(warmup.status(), reqwest::StatusCode::OK);
+
+    // 2. Idle expire, then GET must arrive as 0-RTT early data.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let _ = client
+        .get(format!("https://{addr}/early-get"))
+        .version(http::Version::HTTP_3)
+        .send()
+        .await;
+    let get_is_0rtt = rx.recv().await.expect("GET is_0rtt result");
+    assert!(get_is_0rtt, "expected resumed GET to use 0-RTT early data");
+
+    // 3. Idle expire, then POST must NOT arrive as 0-RTT early data.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let _ = client
+        .post(format!("https://{addr}/post"))
+        .version(http::Version::HTTP_3)
+        .body("data")
+        .send()
+        .await;
+    let post_is_0rtt = rx.recv().await.expect("POST is_0rtt result");
+    assert!(
+        !post_is_0rtt,
+        "expected resumed POST not to use 0-RTT early data"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "expected no unexpected retry connections"
+    );
+
+    srv.await.unwrap();
+}
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn http3_tls_early_data_rejected_retries_over_1rtt() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let endpoint =
+        quinn::Endpoint::server(make_h3_server_config(u32::MAX), "[::1]:0".parse().unwrap())
+            .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let srv_endpoint = endpoint.clone();
+    let srv_count = Arc::clone(&conn_count);
+    let srv = tokio::spawn(async move {
+        let mut tasks = Vec::new();
+        loop {
+            let incoming = tokio::select! {
+                _ = &mut shutdown_rx => break,
+                incoming = srv_endpoint.accept() => match incoming {
+                    Some(inc) => inc,
+                    None => break,
+                },
+            };
+            srv_count.fetch_add(1, Ordering::SeqCst);
+            tasks.push(tokio::spawn(async move {
+                let Ok(conn) = incoming.await else {
+                    return;
+                };
+                let Ok(mut h3_conn) =
+                    h3::server::Connection::<_, bytes::Bytes>::new(h3_quinn::Connection::new(conn))
+                        .await
+                else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3_conn.accept().await {
+                    let Ok((req, stream)) = resolver.resolve_request().await else {
+                        break;
+                    };
+                    let (mut send, _recv) = stream.split();
+                    let _ = send.send_response(http::Response::default()).await;
+                    let _ = send
+                        .send_data(bytes::Bytes::from(req.uri().path().to_string()))
+                        .await;
+                    let _ = send.finish().await;
+                }
+            }));
+        }
+        for task in tasks {
+            task.abort();
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .tls_early_data(true)
+        .http3_max_idle_timeout(std::time::Duration::from_secs(2))
+        .pool_idle_timeout(std::time::Duration::from_millis(50))
+        .build()
+        .expect("client builder");
+
+    // 1. Warmup GET receives a TLS session ticket while early data is allowed.
+    let warmup = client
+        .get(format!("https://{addr}/warmup"))
+        .version(http::Version::HTTP_3)
+        .send()
+        .await
+        .expect("warmup GET");
+    assert_eq!(warmup.status(), reqwest::StatusCode::OK);
+    assert_eq!(warmup.text().await.unwrap(), "/warmup");
+
+    // 2. Disable early data on the server so the resumed 0-RTT attempt is rejected.
+    endpoint.set_server_config(Some(make_h3_server_config(0)));
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let res = client
+        .get(format!("https://{addr}/after-reject"))
+        .version(http::Version::HTTP_3)
+        .send()
+        .await
+        .expect("resumed GET after 0-RTT rejection fallback");
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    assert_eq!(res.text().await.unwrap(), "/after-reject");
+
+    let _ = shutdown_tx.send(());
+    srv.await.unwrap();
+    assert_eq!(
+        conn_count.load(Ordering::SeqCst),
+        3,
+        "expected warmup + rejected 0-RTT + 1-RTT retry connections"
+    );
+}

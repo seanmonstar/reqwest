@@ -18,6 +18,7 @@ use h3_quinn::{Connection, OpenStreams};
 use http::uri::{Authority, Scheme};
 use http::{Request, Response, Uri};
 use log::{error, trace};
+use quinn::ZeroRttAccepted;
 
 pub(super) type Key = (Scheme, Authority);
 
@@ -91,7 +92,15 @@ impl Pool {
                 connecting: HashMap::new(),
                 idle_conns: HashMap::new(),
                 timeout,
+                next_id: 0,
             })),
+        }
+    }
+
+    pub fn remove_if_id(&self, key: &Key, conn_id: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.idle_conns.get(key).is_some_and(|c| c.id == conn_id) {
+            inner.idle_conns.remove(key);
         }
     }
 
@@ -143,12 +152,21 @@ impl Pool {
         lock: ConnectingLock,
         mut driver: h3::client::Connection<Connection, Bytes>,
         tx: SendRequest<OpenStreams, Bytes>,
+        zero_rtt_accepted: Option<ZeroRttAccepted>,
     ) -> PoolClient {
         let (close_tx, close_rx) = std::sync::mpsc::channel();
         tokio::spawn(async move {
             let e = future::poll_fn(|cx| driver.poll_close(cx)).await;
             trace!("poll_close returned error {e:?}");
             close_tx.send(e).ok();
+        });
+
+        let zero_rtt = zero_rtt_accepted.map(|accepted| {
+            let (z_tx, z_rx) = watch::channel(None);
+            tokio::spawn(async move {
+                let _ = z_tx.send(Some(accepted.await));
+            });
+            z_rx
         });
 
         let mut inner = self.inner.lock().unwrap();
@@ -158,7 +176,9 @@ impl Pool {
         let Some(notifier) = inner.connecting.remove(&key) else {
             unreachable!("there should be one connecting lock at a time");
         };
-        let client = PoolClient::new(tx);
+        let conn_id = inner.next_id;
+        inner.next_id = inner.next_id.wrapping_add(1);
+        let client = PoolClient::new(tx, conn_id, zero_rtt);
 
         // Send the client to all our awaiters
         let pool_client = if let Err(watch::error::SendError(Some(unsent_client))) =
@@ -171,7 +191,7 @@ impl Pool {
             client.clone()
         };
 
-        let conn = PoolConnection::new(pool_client, close_rx);
+        let conn = PoolConnection::new(conn_id, pool_client, close_rx);
         inner.insert(key, conn);
 
         client
@@ -182,6 +202,7 @@ struct PoolInner {
     connecting: HashMap<Key, watch::Sender<Option<PoolClient>>>,
     idle_conns: HashMap<Key, PoolConnection>,
     timeout: Option<Duration>,
+    next_id: u64,
 }
 
 impl PoolInner {
@@ -196,12 +217,40 @@ impl PoolInner {
 
 #[derive(Clone)]
 pub struct PoolClient {
+    id: u64,
     inner: SendRequest<OpenStreams, Bytes>,
+    zero_rtt: Option<watch::Receiver<Option<bool>>>,
 }
 
 impl PoolClient {
-    pub fn new(tx: SendRequest<OpenStreams, Bytes>) -> Self {
-        Self { inner: tx }
+    pub fn new(
+        tx: SendRequest<OpenStreams, Bytes>,
+        id: u64,
+        zero_rtt: Option<watch::Receiver<Option<bool>>>,
+    ) -> Self {
+        Self {
+            id,
+            inner: tx,
+            zero_rtt,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Resolves to `None` if this connection was established with a full 1-RTT handshake,
+    /// `Some(true)` if 0-RTT early data was accepted by the server, or `Some(false)` if rejected.
+    pub async fn zero_rtt_accepted(&self) -> Option<bool> {
+        let mut rx = self.zero_rtt.clone()?;
+        if let Some(val) = *rx.borrow() {
+            return Some(val);
+        }
+        let res = match rx.wait_for(Option::is_some).await {
+            Ok(val) => *val,
+            Err(_) => Some(false),
+        };
+        res
     }
 
     pub async fn send_request(
@@ -276,6 +325,7 @@ impl PoolClient {
 }
 
 pub struct PoolConnection {
+    id: u64,
     // This receives errors from polling h3 driver.
     close_rx: Receiver<h3::error::ConnectionError>,
     client: PoolClient,
@@ -283,8 +333,13 @@ pub struct PoolConnection {
 }
 
 impl PoolConnection {
-    pub fn new(client: PoolClient, close_rx: Receiver<h3::error::ConnectionError>) -> Self {
+    pub fn new(
+        id: u64,
+        client: PoolClient,
+        close_rx: Receiver<h3::error::ConnectionError>,
+    ) -> Self {
         Self {
+            id,
             close_rx,
             client,
             idle_timeout: Instant::now(),
