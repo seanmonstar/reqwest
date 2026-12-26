@@ -224,6 +224,113 @@ async fn with_concurrency_limit_layer_success() {
     }
 }
 
+/// Connects to `host` itself, straight to `addr`, and lets the inner service connect everywhere else.
+#[derive(Clone)]
+struct OwnConnectionLayer {
+    host: &'static str,
+    addr: std::net::SocketAddr,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<http::Uri>>>,
+}
+
+impl<S> tower::Layer<S> for OwnConnectionLayer {
+    type Service = OwnConnection<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        OwnConnection {
+            inner,
+            layer: self.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct OwnConnection<S> {
+    inner: S,
+    layer: OwnConnectionLayer,
+}
+
+impl<S> tower::Service<reqwest::connector::Unnameable> for OwnConnection<S>
+where
+    S: tower::Service<
+        reqwest::connector::Unnameable,
+        Response = reqwest::connector::Conn,
+        Error = tower::BoxError,
+    >,
+    S::Future: Send + 'static,
+{
+    type Response = reqwest::connector::Conn;
+    type Error = tower::BoxError;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, dst: reqwest::connector::Unnameable) -> Self::Future {
+        if dst.uri().host() != Some(self.layer.host) {
+            return Box::pin(self.inner.call(dst));
+        }
+
+        self.layer.seen.lock().unwrap().push(dst.uri().clone());
+        let addr = self.layer.addr;
+        Box::pin(async move {
+            let stream = tokio::net::TcpStream::connect(addr).await?;
+            Ok(reqwest::connector::Conn::new(stream))
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn layer_establishes_its_own_connection() {
+    let _ = env_logger::try_init();
+
+    let server = server::http(move |_req| async { http::Response::new("hello".into()) });
+    let seen = std::sync::Arc::default();
+
+    let client = reqwest::Client::builder()
+        .connector_layer(OwnConnectionLayer {
+            host: "tunneled.invalid",
+            addr: server.addr(),
+            seen: std::sync::Arc::clone(&seen),
+        })
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    // `.invalid` never resolves, so this only succeeds over the layer's own connection.
+    let tunneled = client
+        .get(format!(
+            "http://tunneled.invalid:{}/path",
+            server.addr().port()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tunneled.text().await.unwrap(), "hello");
+
+    let direct = client
+        .get(format!("http://{}/path", server.addr()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct.text().await.unwrap(), "hello");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        1,
+        "only the tunneled host went through the layer's connection"
+    );
+    assert_eq!(seen[0].host(), Some("tunneled.invalid"));
+    assert_eq!(seen[0].port_u16(), Some(server.addr().port()));
+}
+
 #[cfg(feature = "blocking")]
 #[test]
 fn non_op_layer_blocking_client() {
