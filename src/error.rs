@@ -159,6 +159,11 @@ impl Error {
         let mut source = self.source();
 
         while let Some(err) = source {
+            #[cfg(feature = "http3")]
+            if err.is::<crate::async_impl::h3_client::connect::H3ConnectError>() {
+                return true;
+            }
+
             if let Some(hyper_err) = err.downcast_ref::<hyper_util::client::legacy::Error>() {
                 if hyper_err.is_connect() {
                     return true;

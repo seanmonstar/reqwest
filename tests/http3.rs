@@ -64,7 +64,10 @@ async fn http3_test_failed_connection() {
         .await
         .unwrap_err();
 
+    assert!(err.is_connect());
     let err = err
+        .source()
+        .unwrap()
         .source()
         .unwrap()
         .source()
@@ -81,6 +84,8 @@ async fn http3_test_failed_connection() {
         .unwrap_err();
 
     let err = err
+        .source()
+        .unwrap()
         .source()
         .unwrap()
         .source()
@@ -478,6 +483,7 @@ async fn http3_test_reconnection() {
         .await
         .unwrap_err();
 
+    assert!(!err.is_connect());
     let err = err
         .source()
         .unwrap()
