@@ -54,7 +54,7 @@ blocking = ["dep:futures-channel", "futures-channel?/sink", "dep:futures-util", 
 
 charset = ["dep:encoding_rs", "dep:mime"]
 
-cookies = ["dep:cookie_crate", "dep:cookie_store"]
+cookies = ["dep:cookie_crate", "dep:cookie_store", "dep:psl"]
 
 gzip = ["tower-http/decompression-gzip"]
 brotli = ["tower-http/decompression-br"]
@@ -146,6 +146,7 @@ rustls-platform-verifier = { version = ">=0.6.0, <0.8.0", optional = true }
 ## cookies
 cookie_crate = { version = "0.18.0", package = "cookie", optional = true }
 cookie_store = { version = "0.22.0", optional = true }
+psl = { version = "2", optional = true }
 
 ## stream
 tokio-util = { version = "0.7.9", default-features = false, features = ["io"], optional = true }
