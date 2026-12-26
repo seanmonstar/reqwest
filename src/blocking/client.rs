@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use tower::Layer;
 use tower::Service;
 
+use super::body::BodySendError;
 use super::request::{Request, RequestBuilder};
 use super::response::Response;
 use super::wait;
@@ -707,6 +708,20 @@ impl ClientBuilder {
     /// Default is `true`.
     pub fn tcp_nodelay(self, enabled: bool) -> ClientBuilder {
         self.with_inner(move |inner| inner.tcp_nodelay(enabled))
+    }
+
+    /// Configure `SO_LINGER` on TCP connections.
+    ///
+    /// `None` uses the socket default. Zero resets the connection on close and
+    /// discards unsent data. A nonzero duration can delay close while pending
+    /// data is sent.
+    ///
+    /// It does not apply to Unix sockets, Windows named pipes, or HTTP/3.
+    pub fn tcp_linger<D>(self, val: D) -> ClientBuilder
+    where
+        D: Into<Option<Duration>>,
+    {
+        self.with_inner(move |inner| inner.tcp_linger(val))
     }
 
     /// Bind to a local IP Address.
@@ -1528,7 +1543,12 @@ impl ClientHandle {
         let result: Result<crate::Result<async_impl::Response>, wait::Waited<crate::Error>> =
             if let Some(body) = body {
                 let f = async move {
-                    body.send().await?;
+                    match body.send().await {
+                        // If hyper stopped taking the body, it's done with the
+                        // request, and `rx` has the response or hyper's error.
+                        Ok(()) | Err(BodySendError::RequestFinished) => {}
+                        Err(BodySendError::Read(err)) => return Err(err),
+                    }
                     rx.await.map_err(|_canceled| event_loop_panicked())
                 };
                 wait::timeout(f, timeout)
