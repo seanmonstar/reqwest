@@ -158,6 +158,43 @@ fn test_post_large_reader() {
 }
 
 #[test]
+fn test_post_reader_chunk_size() {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct MaxRead(std::io::Cursor<Vec<u8>>, Arc<AtomicUsize>);
+
+    impl Read for MaxRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1.fetch_max(buf.len(), Ordering::SeqCst);
+            self.0.read(buf)
+        }
+    }
+
+    let server = server::http(move |req| async move {
+        let data = req.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&*data, &[7; 5_000][..]);
+
+        http::Response::default()
+    });
+
+    let url = format!("http://{}/chunk-size", server.addr());
+    let client = reqwest::blocking::Client::new();
+
+    for (size, expected) in [(0, 1), (1_000, 1_000)] {
+        let max_read = Arc::new(AtomicUsize::new(0));
+        let reader = MaxRead(std::io::Cursor::new(vec![7; 5_000]), max_read.clone());
+        let body = reqwest::blocking::Body::new(reader).chunk_size(size);
+
+        let res = client.post(&url).body(body).send().unwrap();
+
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        assert_eq!(max_read.load(Ordering::SeqCst), expected);
+    }
+}
+
+#[test]
 #[cfg(feature = "form")]
 fn test_post_form() {
     let server = server::http(move |req| async move {
