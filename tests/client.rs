@@ -163,7 +163,7 @@ async fn response_text_strips_bom() {
 async fn response_text_large() {
     let _ = env_logger::try_init();
 
-    let body = "Hello ".repeat(100_000);
+    let body = "Hellö ".repeat(100_000);
     let expected = body.clone();
     let server = server::http(move |_req| {
         let body = body.clone();

@@ -224,8 +224,8 @@ impl Response {
         let (text, _, _) = encoding.decode(&full);
         match text {
             Cow::Owned(text) => Ok(text),
-            Cow::Borrowed(text) if text.len() == full.len() => {
-                Ok(String::from_utf8(full.into()).expect("decoded as utf-8"))
+            Cow::Borrowed(text) if std::ptr::eq(text.as_bytes(), &full[..]) => {
+                Ok(unsafe { String::from_utf8_unchecked(full.into()) })
             }
             Cow::Borrowed(text) => Ok(text.to_owned()),
         }
