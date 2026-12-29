@@ -6,7 +6,10 @@ mod support;
 
 #[tokio::test]
 async fn unix_socket_works() {
-    let server = support::not_tcp::uds(move |_| async move { http::Response::default() });
+    let server = support::not_tcp::uds(move |req| async move {
+        assert!(!req.headers().contains_key("proxy-authorization"));
+        http::Response::default()
+    });
 
     let res = reqwest::Client::builder()
         .unix_socket(server.path())
@@ -22,11 +25,22 @@ async fn unix_socket_works() {
 
 #[tokio::test]
 async fn unix_socket_ignores_proxies() {
-    let server = support::not_tcp::uds(move |_| async move { http::Response::default() });
+    let server = support::not_tcp::uds(move |req| async move {
+        assert!(!req.headers().contains_key("proxy-authorization"));
+        assert!(!req.headers().contains_key("x-proxy-only"));
+        http::Response::default()
+    });
+
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-proxy-only", http::HeaderValue::from_static("secret"));
+    let proxy = reqwest::Proxy::http("http://dont.use.me.local")
+        .unwrap()
+        .basic_auth("user", "password")
+        .headers(headers);
 
     let res = reqwest::Client::builder()
         .unix_socket(server.path())
-        .proxy(reqwest::Proxy::http("http://dont.use.me.local").unwrap())
+        .proxy(proxy)
         .build()
         .unwrap()
         .get("http://yolo.local/foo")

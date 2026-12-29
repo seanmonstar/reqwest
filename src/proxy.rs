@@ -788,6 +788,11 @@ impl Custom {
             .and_then(|target| {
                 let m = matcher::Matcher::builder()
                     .all(String::from(target))
+                    .no(self
+                        .no_proxy
+                        .as_ref()
+                        .map(|n| n.inner.as_ref())
+                        .unwrap_or(""))
                     .build();
 
                 m.intercept(uri)
@@ -904,6 +909,30 @@ mod tests {
         let got = p.intercept(&url("http://anywhere.local")).unwrap();
         let auth = got.basic_auth().unwrap();
         assert_eq!(auth, "testme");
+    }
+
+    #[test]
+    fn test_custom_with_no_proxy() {
+        let target = "http://example.domain/";
+        let p = Proxy::custom(move |_| target.parse::<Url>().ok())
+            .no_proxy(NoProxy::from_string("direct.tld, sub.direct2.tld"))
+            .into_matcher();
+
+        assert!(p.intercept(&url("http://direct.tld")).is_none());
+        assert!(p.intercept(&url("https://direct.tld")).is_none());
+        assert!(p.intercept(&url("http://sub.direct2.tld")).is_none());
+        assert!(p.intercept(&url("http://www.sub.direct2.tld")).is_none());
+        assert_eq!(intercepted_uri(&p, "http://proxied.tld"), target);
+
+        let wildcard = Proxy::custom(move |_| target.parse::<Url>().ok())
+            .no_proxy(NoProxy::from_string("*"))
+            .into_matcher();
+        assert!(wildcard.intercept(&url("http://anywhere.local")).is_none());
+
+        let none = Proxy::custom(move |_| target.parse::<Url>().ok())
+            .no_proxy(None)
+            .into_matcher();
+        assert_eq!(intercepted_uri(&none, "http://direct.tld"), target);
     }
 
     #[test]
