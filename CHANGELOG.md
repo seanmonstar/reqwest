@@ -1,3 +1,19 @@
+## v0.13.6
+
+- Add `ClientBuilder::no_decompression()` to disable all automatic response decompression.
+- Add `ClientBuilder::tcp_linger()` to configure `SO_LINGER` on TCP sockets.
+- Add `ClientBuilder::http2_header_table_size()` and `ClientBuilder::http2_max_concurrent_streams()` options.
+- Fix `read_timeout` to exclude pauses between response body reads.
+- Fix the `blocking` client to return the response when the server replies before the request body is sent.
+- Fix retry policies to exclude out-of-scope requests from retries and the retry budget.
+- Fix escaping of quoted multipart parameters and encoding of delimiters in extended field names.
+- Fix custom proxies to respect `Proxy::no_proxy()`.
+- Fix sending proxy headers over Unix sockets and Windows named pipes.
+- Fix `ClientBuilder::build()` to return an error if a proxy URL cannot be parsed.
+- Include the proxy address in errors when establishing a tunnel or connecting to a SOCKS proxy.
+- Avoid unnecessary header clones and only reparse the response URL after a redirect.
+- Upgrade tower-http to 0.7, h3 to 0.0.9 and h3-quinn to 0.0.12.
+
 ## v0.13.5
 
 - Add `Error::is_dns()` to identify errors caused by DNS resolution failures.
