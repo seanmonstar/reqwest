@@ -127,7 +127,9 @@ async fn response_text() {
 async fn response_text_invalid_utf8() {
     let _ = env_logger::try_init();
 
-    let server = server::http(move |_req| async { http::Response::new(b"Hello \xff"[..].into()) });
+    let server = server::http(move |_req| async {
+        http::Response::new(b"Hell\xc3\xb6 \xffw\xc3\xb6rld\xff"[..].into())
+    });
 
     let client = Client::new();
 
@@ -137,7 +139,7 @@ async fn response_text_invalid_utf8() {
         .await
         .expect("Failed to get");
     let text = res.text().await.expect("Failed to get text");
-    assert_eq!("Hello \u{fffd}", text);
+    assert_eq!("Hellö \u{fffd}wörld\u{fffd}", text);
 }
 
 #[tokio::test]

@@ -171,8 +171,20 @@ impl Response {
         #[cfg(not(feature = "charset"))]
         {
             let full = self.bytes().await?;
-            Ok(String::from_utf8(full.into())
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+            Ok(String::from_utf8(full.into()).unwrap_or_else(|e| {
+                let (valid, rest) = e.as_bytes().split_at(e.utf8_error().valid_up_to());
+                // SAFETY: `from_utf8` already checked everything before `valid_up_to`.
+                let valid = unsafe { std::str::from_utf8_unchecked(valid) };
+                let mut text = String::with_capacity(e.as_bytes().len());
+                text.push_str(valid);
+                for chunk in rest.utf8_chunks() {
+                    text.push_str(chunk.valid());
+                    if !chunk.invalid().is_empty() {
+                        text.push(char::REPLACEMENT_CHARACTER);
+                    }
+                }
+                text
+            }))
         }
     }
 
