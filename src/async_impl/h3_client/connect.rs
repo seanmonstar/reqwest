@@ -8,6 +8,8 @@ use http::Uri;
 use hyper_util::client::legacy::connect::dns::Name;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Endpoint, TransportConfig};
+use std::error::Error as StdError;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -272,5 +274,20 @@ impl H3Connector {
         } else {
             ipv4_connect.await
         }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct H3ConnectError(pub(super) BoxError);
+
+impl fmt::Display for H3ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("error connecting over HTTP/3")
+    }
+}
+
+impl StdError for H3ConnectError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&*self.0)
     }
 }

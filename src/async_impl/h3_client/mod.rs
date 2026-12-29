@@ -6,9 +6,9 @@ mod pool;
 
 use crate::async_impl::body::ResponseBody;
 use crate::async_impl::h3_client::pool::{Key, Pool, PoolClient};
-use crate::error::{BoxError, Error, Kind};
+use crate::error::{BoxError, Error};
 use crate::{error, Body};
-use connect::H3Connector;
+use connect::{H3ConnectError, H3Connector};
 use http::{Request, Response};
 use log::trace;
 use std::future::{self, Future};
@@ -64,14 +64,11 @@ impl H3Client {
         key: Key,
         req: Request<Body>,
     ) -> Result<Response<ResponseBody>, Error> {
-        let mut pooled = match self.get_pooled_client(key).await {
-            Ok(client) => client,
-            Err(e) => return Err(error::request(e)),
-        };
-        pooled
-            .send_request(req)
+        let mut pooled = self
+            .get_pooled_client(key)
             .await
-            .map_err(|e| Error::new(Kind::Request, Some(e)))
+            .map_err(|e| error::request(H3ConnectError(e)))?;
+        pooled.send_request(req).await.map_err(error::request)
     }
 
     pub fn request(&self, mut req: Request<Body>) -> H3ResponseFuture {
