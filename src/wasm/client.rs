@@ -147,15 +147,9 @@ impl Client {
 
     // merge request headers with Client default_headers, prior to external http fetch
     fn merge_headers(&self, req: &mut Request) {
-        use http::header::Entry;
-        let headers: &mut HeaderMap = req.headers_mut();
         // insert default headers in the request headers
         // without overwriting already appended headers.
-        for (key, value) in self.config.headers.iter() {
-            if let Entry::Vacant(entry) = headers.entry(key) {
-                entry.insert(value.clone());
-            }
-        }
+        crate::util::insert_default_headers(req.headers_mut(), &self.config.headers);
     }
 
     pub(super) fn execute_request(
@@ -348,9 +342,7 @@ impl ClientBuilder {
 
     /// Sets the default headers for every request
     pub fn default_headers(mut self, headers: HeaderMap) -> ClientBuilder {
-        for (key, value) in headers.iter() {
-            self.config.headers.insert(key, value.clone());
-        }
+        crate::util::replace_headers(&mut self.config.headers, headers);
         self
     }
 }
