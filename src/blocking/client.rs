@@ -298,6 +298,18 @@ impl ClientBuilder {
         self.with_inner(|inner| inner.deflate(enable))
     }
 
+    /// Disable all automatic response body decompression.
+    ///
+    /// This includes any decompression algorithms added in the future, regardless
+    /// of which optional features are enabled.
+    ///
+    /// An explicitly set `Accept-Encoding` request header is preserved and does
+    /// not enable decompression. Individual algorithms can be enabled again by
+    /// calling their respective methods after this method.
+    pub fn no_decompression(self) -> ClientBuilder {
+        self.with_inner(|inner| inner.no_decompression())
+    }
+
     /// Disable auto response body gzip decompression.
     ///
     /// This method exists even if the optional `gzip` feature is not enabled.
@@ -708,6 +720,20 @@ impl ClientBuilder {
     /// Default is `true`.
     pub fn tcp_nodelay(self, enabled: bool) -> ClientBuilder {
         self.with_inner(move |inner| inner.tcp_nodelay(enabled))
+    }
+
+    /// Configure `SO_LINGER` on TCP connections.
+    ///
+    /// `None` uses the socket default. Zero resets the connection on close and
+    /// discards unsent data. A nonzero duration can delay close while pending
+    /// data is sent.
+    ///
+    /// It does not apply to Unix sockets, Windows named pipes, or HTTP/3.
+    pub fn tcp_linger<D>(self, val: D) -> ClientBuilder
+    where
+        D: Into<Option<Duration>>,
+    {
+        self.with_inner(move |inner| inner.tcp_linger(val))
     }
 
     /// Bind to a local IP Address.

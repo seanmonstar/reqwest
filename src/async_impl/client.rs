@@ -121,6 +121,21 @@ struct Accepts {
     deflate: bool,
 }
 
+impl Accepts {
+    fn none() -> Accepts {
+        Accepts {
+            #[cfg(feature = "gzip")]
+            gzip: false,
+            #[cfg(feature = "brotli")]
+            brotli: false,
+            #[cfg(feature = "zstd")]
+            zstd: false,
+            #[cfg(feature = "deflate")]
+            deflate: false,
+        }
+    }
+}
+
 impl Default for Accepts {
     fn default() -> Accepts {
         Accepts {
@@ -173,6 +188,7 @@ struct Config {
     connection_verbose: bool,
     pool_idle_timeout: Option<Duration>,
     pool_max_idle_per_host: usize,
+    tcp_linger: Option<Duration>,
     tcp_keepalive: Option<Duration>,
     tcp_keepalive_interval: Option<Duration>,
     tcp_keepalive_retries: Option<u32>,
@@ -305,6 +321,7 @@ impl ClientBuilder {
                 connection_verbose: false,
                 pool_idle_timeout: Some(Duration::from_secs(90)),
                 pool_max_idle_per_host: usize::MAX,
+                tcp_linger: None,
                 tcp_keepalive: Some(Duration::from_secs(15)),
                 tcp_keepalive_interval: Some(Duration::from_secs(15)),
                 tcp_keepalive_retries: Some(3),
@@ -415,7 +432,13 @@ impl ClientBuilder {
     /// This method fails if a TLS backend cannot be initialized, or the resolver
     /// cannot load the system configuration.
     pub fn build(self) -> crate::Result<Client> {
-        let config = self.config;
+        // Local transports bypass proxies. Disable them before the client and
+        // connector share the proxy list so requests also skip proxy headers.
+        let config = if self.config.uses_local_transport() {
+            self.no_proxy().config
+        } else {
+            self.config
+        };
 
         if let Some(err) = config.error {
             return Err(err);
@@ -929,6 +952,7 @@ impl ClientBuilder {
 
         connector_builder.set_timeout(config.connect_timeout);
         connector_builder.set_verbose(config.connection_verbose);
+        connector_builder.set_linger(config.tcp_linger);
         connector_builder.set_keepalive(config.tcp_keepalive);
         connector_builder.set_keepalive_interval(config.tcp_keepalive_interval);
         connector_builder.set_keepalive_retries(config.tcp_keepalive_retries);
@@ -1330,6 +1354,19 @@ impl ClientBuilder {
         self
     }
 
+    /// Disable all automatic response body decompression.
+    ///
+    /// This includes any decompression algorithms added in the future, regardless
+    /// of which optional features are enabled.
+    ///
+    /// An explicitly set `Accept-Encoding` request header is preserved and does
+    /// not enable decompression. Individual algorithms can be enabled again by
+    /// calling their respective methods after this method.
+    pub fn no_decompression(mut self) -> ClientBuilder {
+        self.config.accepts = Accepts::none();
+        self
+    }
+
     /// Disable auto response body gzip decompression.
     ///
     /// This method exists even if the optional `gzip` feature is not enabled.
@@ -1435,7 +1472,10 @@ impl ClientBuilder {
     ///
     /// Adding a proxy will disable the automatic usage of the "system" proxy.
     pub fn proxy(mut self, proxy: Proxy) -> ClientBuilder {
-        self.config.proxies.push(proxy.into_matcher());
+        match proxy.into_matcher() {
+            Ok(matcher) => self.config.proxies.push(matcher),
+            Err(err) => self.config.error = Some(err),
+        }
         self.config.auto_sys_proxy = false;
         self
     }
@@ -1728,6 +1768,21 @@ impl ClientBuilder {
     /// Default is `true`.
     pub fn tcp_nodelay(mut self, enabled: bool) -> ClientBuilder {
         self.config.nodelay = enabled;
+        self
+    }
+
+    /// Configure `SO_LINGER` on TCP connections.
+    ///
+    /// `None` uses the socket default. Zero resets the connection on close and
+    /// discards unsent data. A nonzero duration can delay close while pending
+    /// data is sent.
+    ///
+    /// It does not apply to Unix sockets, Windows named pipes, or HTTP/3.
+    pub fn tcp_linger<D>(mut self, val: D) -> ClientBuilder
+    where
+        D: Into<Option<Duration>>,
+    {
+        self.config.tcp_linger = val.into();
         self
     }
 
@@ -2829,6 +2884,17 @@ impl fmt::Debug for ClientBuilder {
 }
 
 impl Config {
+    fn uses_local_transport(&self) -> bool {
+        #[cfg(unix)]
+        return self.unix_socket.is_some();
+
+        #[cfg(target_os = "windows")]
+        return self.windows_named_pipe.is_some();
+
+        #[cfg(not(any(unix, target_os = "windows")))]
+        false
+    }
+
     fn fmt_fields(&self, f: &mut fmt::DebugStruct<'_, '_>) {
         // Instead of deriving Debug, only print fields when their output
         // would provide relevant or interesting data.
@@ -3166,9 +3232,13 @@ impl Future for PendingRequest {
             .extensions()
             .get::<tower_http::follow_redirect::RequestUri>()
         {
-            self.url = match Url::parse(&url.0.to_string()) {
-                Ok(url) => url,
-                Err(e) => return Poll::Ready(Err(crate::error::decode(e))),
+            if url.0 == self.url[..url::Position::AfterQuery] {
+                self.url.set_fragment(None);
+            } else {
+                self.url = match Url::parse(&url.0.to_string()) {
+                    Ok(url) => url,
+                    Err(e) => return Poll::Ready(Err(crate::error::decode(e))),
+                }
             }
         };
 
