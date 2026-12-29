@@ -1444,7 +1444,10 @@ impl ClientBuilder {
     ///
     /// Adding a proxy will disable the automatic usage of the "system" proxy.
     pub fn proxy(mut self, proxy: Proxy) -> ClientBuilder {
-        self.config.proxies.push(proxy.into_matcher());
+        match proxy.into_matcher() {
+            Ok(matcher) => self.config.proxies.push(matcher),
+            Err(err) => self.config.error = Some(err),
+        }
         self.config.auto_sys_proxy = false;
         self
     }

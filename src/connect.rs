@@ -950,7 +950,8 @@ fn proxy_connect(uri: &http::Uri, source: BoxError) -> BoxError {
 fn proxy_error_omits_password_suffix_after_unescaped_at() {
     let matcher = hyper_util::client::proxy::matcher::Matcher::builder()
         .https("http://user:password@secret-suffix@proxy.example:8080")
-        .build();
+        .build_strict()
+        .unwrap();
     let proxy = matcher
         .intercept(&"https://example.org/".parse().unwrap())
         .unwrap();
