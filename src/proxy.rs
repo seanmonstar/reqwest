@@ -363,7 +363,7 @@ impl Proxy {
         self
     }
 
-    pub(crate) fn into_matcher(self) -> Matcher {
+    pub(crate) fn into_matcher(self) -> crate::Result<Matcher> {
         let Proxy {
             intercept,
             extra,
@@ -382,7 +382,8 @@ impl Proxy {
                     matcher::Matcher::builder()
                         .all(String::from(url))
                         .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
-                        .build(),
+                        .build_strict()
+                        .map_err(crate::error::builder)?,
                 )
             }
             Intercept::Http(url) => {
@@ -393,7 +394,8 @@ impl Proxy {
                     matcher::Matcher::builder()
                         .http(String::from(url))
                         .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
-                        .build(),
+                        .build_strict()
+                        .map_err(crate::error::builder)?,
                 )
             }
             Intercept::Https(url) => {
@@ -404,7 +406,8 @@ impl Proxy {
                     matcher::Matcher::builder()
                         .https(String::from(url))
                         .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
-                        .build(),
+                        .build_strict()
+                        .map_err(crate::error::builder)?,
                 )
             }
             Intercept::Custom(mut custom) => {
@@ -415,12 +418,12 @@ impl Proxy {
             }
         };
 
-        Matcher {
+        Ok(Matcher {
             inner,
             extra,
             maybe_has_http_auth,
             maybe_has_http_custom_headers,
-        }
+        })
     }
 
     /*
@@ -793,7 +796,7 @@ impl Custom {
                         .as_ref()
                         .map(|n| n.inner.as_ref())
                         .unwrap_or(""))
-                    .build();
+                    .build_lossy();
 
                 m.intercept(uri)
             })
@@ -819,6 +822,21 @@ mod tests {
         s.parse().unwrap()
     }
 
+    #[test]
+    fn unsupported_explicit_proxy_fails_client_build() {
+        for proxy in [
+            Proxy::all("ftp://proxy.example"),
+            Proxy::http("ftp://proxy.example"),
+            Proxy::https("ftp://proxy.example"),
+        ] {
+            let err = crate::Client::builder()
+                .proxy(proxy.unwrap())
+                .build()
+                .unwrap_err();
+            assert!(err.is_builder());
+        }
+    }
+
     fn intercepted_uri(p: &Matcher, s: &str) -> Uri {
         p.intercept(&s.parse().unwrap()).unwrap().uri().clone()
     }
@@ -826,7 +844,7 @@ mod tests {
     #[test]
     fn test_http() {
         let target = "http://example.domain/";
-        let p = Proxy::http(target).unwrap().into_matcher();
+        let p = Proxy::http(target).unwrap().into_matcher().unwrap();
 
         let http = "http://hyper.rs";
         let other = "https://hyper.rs";
@@ -838,7 +856,7 @@ mod tests {
     #[test]
     fn test_https() {
         let target = "http://example.domain/";
-        let p = Proxy::https(target).unwrap().into_matcher();
+        let p = Proxy::https(target).unwrap().into_matcher().unwrap();
 
         let http = "http://hyper.rs";
         let other = "https://hyper.rs";
@@ -850,7 +868,7 @@ mod tests {
     #[test]
     fn test_all() {
         let target = "http://example.domain/";
-        let p = Proxy::all(target).unwrap().into_matcher();
+        let p = Proxy::all(target).unwrap().into_matcher().unwrap();
 
         let http = "http://hyper.rs";
         let https = "https://hyper.rs";
@@ -860,6 +878,14 @@ mod tests {
         assert_eq!(intercepted_uri(&p, http), target);
         assert_eq!(intercepted_uri(&p, https), target);
         //assert_eq!(intercepted_uri(&p, other), target);
+    }
+
+    #[test]
+    fn unsupported_custom_proxy_is_skipped() {
+        let matcher = Proxy::custom(|_| Some("ftp://proxy.example"))
+            .into_matcher()
+            .unwrap();
+        assert!(matcher.intercept(&url("https://example.org")).is_none());
     }
 
     #[test]
@@ -875,7 +901,8 @@ mod tests {
                 None::<Url>
             }
         })
-        .into_matcher();
+        .into_matcher()
+        .unwrap();
 
         let http = "http://seanmonstar.com";
         let https = "https://hyper.rs";
@@ -892,7 +919,8 @@ mod tests {
         let p = Proxy::all(target)
             .unwrap()
             .custom_http_auth(http::HeaderValue::from_static("testme"))
-            .into_matcher();
+            .into_matcher()
+            .unwrap();
 
         let got = p.intercept(&url("http://anywhere.local")).unwrap();
         let auth = got.basic_auth().unwrap();
@@ -904,7 +932,8 @@ mod tests {
         let target = "http://example.domain/";
         let p = Proxy::custom(move |_| target.parse::<Url>().ok())
             .custom_http_auth(http::HeaderValue::from_static("testme"))
-            .into_matcher();
+            .into_matcher()
+            .unwrap();
 
         let got = p.intercept(&url("http://anywhere.local")).unwrap();
         let auth = got.basic_auth().unwrap();
@@ -916,7 +945,8 @@ mod tests {
         let target = "http://example.domain/";
         let p = Proxy::custom(move |_| target.parse::<Url>().ok())
             .no_proxy(NoProxy::from_string("direct.tld, sub.direct2.tld"))
-            .into_matcher();
+            .into_matcher()
+            .unwrap();
 
         assert!(p.intercept(&url("http://direct.tld")).is_none());
         assert!(p.intercept(&url("https://direct.tld")).is_none());
@@ -926,12 +956,14 @@ mod tests {
 
         let wildcard = Proxy::custom(move |_| target.parse::<Url>().ok())
             .no_proxy(NoProxy::from_string("*"))
-            .into_matcher();
+            .into_matcher()
+            .unwrap();
         assert!(wildcard.intercept(&url("http://anywhere.local")).is_none());
 
         let none = Proxy::custom(move |_| target.parse::<Url>().ok())
             .no_proxy(None)
-            .into_matcher();
+            .into_matcher()
+            .unwrap();
         assert_eq!(intercepted_uri(&none, "http://direct.tld"), target);
     }
 
@@ -939,25 +971,36 @@ mod tests {
     fn test_maybe_has_http_auth() {
         let m = Proxy::all("https://letme:in@yo.local")
             .unwrap()
-            .into_matcher();
+            .into_matcher()
+            .unwrap();
         assert!(m.maybe_has_http_auth(), "https forwards");
 
         let m = Proxy::all("http://letme:in@yo.local")
             .unwrap()
-            .into_matcher();
+            .into_matcher()
+            .unwrap();
         assert!(m.maybe_has_http_auth(), "http forwards");
 
-        let m = Proxy::all("http://:in@yo.local").unwrap().into_matcher();
+        let m = Proxy::all("http://:in@yo.local")
+            .unwrap()
+            .into_matcher()
+            .unwrap();
         assert!(m.maybe_has_http_auth(), "http forwards with empty username");
 
-        let m = Proxy::all("http://letme:@yo.local").unwrap().into_matcher();
+        let m = Proxy::all("http://letme:@yo.local")
+            .unwrap()
+            .into_matcher()
+            .unwrap();
         assert!(m.maybe_has_http_auth(), "http forwards with empty password");
     }
 
     #[test]
     fn test_socks_proxy_default_port() {
         {
-            let m = Proxy::all("socks5://example.com").unwrap().into_matcher();
+            let m = Proxy::all("socks5://example.com")
+                .unwrap()
+                .into_matcher()
+                .unwrap();
 
             let http = "http://hyper.rs";
             let https = "https://hyper.rs";
@@ -968,7 +1011,8 @@ mod tests {
             // custom port
             let m = Proxy::all("socks5://example.com:1234")
                 .unwrap()
-                .into_matcher();
+                .into_matcher()
+                .unwrap();
 
             assert_eq!(intercepted_uri(&m, http).port_u16(), Some(1234));
             assert_eq!(intercepted_uri(&m, https).port_u16(), Some(1234));
