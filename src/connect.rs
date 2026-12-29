@@ -807,7 +807,9 @@ impl ConnectorService {
                     let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
                     let inner =
                         hyper_tls::HttpsConnector::from((http.clone(), tls_connector.clone()))
-                            .map_err(move |original_err| proxy_connect(&proxy_dst, original_err));
+                            .map_err(move |original_err| {
+                                proxy_connect_error(&proxy_dst, original_err)
+                            });
                     // TODO: we could cache constructing this
                     let mut tunnel = hyper_util::client::legacy::connect::proxy::Tunnel::new(
                         proxy.uri().clone(),
@@ -855,7 +857,7 @@ impl ConnectorService {
                     log::trace!("tunneling HTTPS over proxy");
                     let http = http.clone();
                     let inner = hyper_rustls::HttpsConnector::from((http, tls_proxy.clone()))
-                        .map_err(move |original_err| proxy_connect(&proxy_dst, original_err));
+                        .map_err(move |original_err| proxy_connect_error(&proxy_dst, original_err));
                     // TODO: we could cache constructing this
                     let mut tunnel = hyper_util::client::legacy::connect::proxy::Tunnel::new(
                         proxy.uri().clone(),
@@ -897,7 +899,7 @@ impl ConnectorService {
 
         self.connect_with_maybe_proxy(proxy_dst, true)
             .await
-            .map_err(|original_err| proxy_connect(proxy.uri(), original_err))
+            .map_err(|original_err| proxy_connect_error(proxy.uri(), original_err))
     }
 
     #[cfg(any(unix, target_os = "windows"))]
@@ -931,7 +933,7 @@ impl std::error::Error for ProxyError {
 /// Redact credentials before adding the proxy address to the connection error.
 /// For example, report `http://user:secret@proxy:8080` as `http://proxy:8080`.
 /// If the redacted address doesn't parse as a URL, omit the address entirely.
-fn proxy_connect(uri: &http::Uri, source: BoxError) -> BoxError {
+fn proxy_connect_error(uri: &http::Uri, source: BoxError) -> BoxError {
     let url = uri
         .scheme()
         .zip(uri.authority())
@@ -954,7 +956,7 @@ fn proxy_error_omits_password_suffix_after_unescaped_at() {
     let proxy = matcher
         .intercept(&"https://example.org/".parse().unwrap())
         .unwrap();
-    let err = proxy_connect(proxy.uri(), "connection refused".into());
+    let err = proxy_connect_error(proxy.uri(), "connection refused".into());
     assert_eq!(
         err.to_string(),
         "failed to connect to proxy (http://proxy.example:8080/)"
@@ -2007,14 +2009,12 @@ mod socks {
         match proxy.uri().scheme_str() {
             Some("socks4") | Some("socks4a") => {
                 let mut svc = SocksV4::new(proxy_uri, http_connector);
-                let stream = Service::call(&mut svc, dst_uri)
-                    .await
-                    .map_err(|e| {
-                        super::proxy_connect(
-                            proxy.uri(),
-                            Box::new(SocksProxyError::SocksConnect(e.into())),
-                        )
-                    })?;
+                let stream = Service::call(&mut svc, dst_uri).await.map_err(|e| {
+                    super::proxy_connect_error(
+                        proxy.uri(),
+                        Box::new(SocksProxyError::SocksConnect(e.into())),
+                    )
+                })?;
                 Ok(stream.into_inner())
             }
             Some("socks5") | Some("socks5h") => {
@@ -2024,14 +2024,12 @@ mod socks {
                 } else {
                     SocksV5::new(proxy_uri, http_connector)
                 };
-                let stream = Service::call(&mut svc, dst_uri)
-                    .await
-                    .map_err(|e| {
-                        super::proxy_connect(
-                            proxy.uri(),
-                            Box::new(SocksProxyError::SocksConnect(e.into())),
-                        )
-                    })?;
+                let stream = Service::call(&mut svc, dst_uri).await.map_err(|e| {
+                    super::proxy_connect_error(
+                        proxy.uri(),
+                        Box::new(SocksProxyError::SocksConnect(e.into())),
+                    )
+                })?;
                 Ok(stream.into_inner())
             }
             _ => unreachable!(),
