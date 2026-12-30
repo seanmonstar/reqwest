@@ -1,3 +1,47 @@
+## v0.13.6
+
+- Add `ClientBuilder::no_decompression()` to disable all automatic response decompression.
+- Add `ClientBuilder::tcp_linger()` to configure `SO_LINGER` on TCP sockets.
+- Add `ClientBuilder::http2_header_table_size()` and `ClientBuilder::http2_max_concurrent_streams()` options.
+- Fix `read_timeout` to exclude pauses between response body reads.
+- Fix the `blocking` client to return the response when the server replies before the request body is sent.
+- Fix retry policies to exclude out-of-scope requests from retries and the retry budget.
+- Fix escaping of quoted multipart parameters and encoding of delimiters in extended field names.
+- Fix custom proxies to respect `Proxy::no_proxy()`.
+- Fix sending proxy headers over Unix sockets and Windows named pipes.
+- Fix `ClientBuilder::build()` to return an error if a proxy URL cannot be parsed.
+- Include the proxy address in errors when establishing a tunnel or connecting to a SOCKS proxy.
+- Avoid unnecessary header clones and only reparse the response URL after a redirect.
+- Upgrade tower-http to 0.7, h3 to 0.0.9 and h3-quinn to 0.0.12.
+
+## v0.13.5
+
+- Add `Error::is_dns()` to identify errors caused by DNS resolution failures.
+- Add `ClientBuilder::http1_max_headers(usize)` to configure the maximum number of headers accepted in an HTTP/1 response (default 100).
+- Add TLS version to `TlsInfo` extension.
+- Fix hickory-dns feature to use `Ipv6AndIpv4` strategy to prefer IPv6.
+- Fix sending wrong proxy-auth if multiple proxies intercept a given URL.
+
+## v0.13.4
+
+- Add `ClientBuilder::tls_sslkeylogfile(bool)` option to allow using the related environment variable.
+- Add `ClientBuilder::http2_keep_alive_*` options for the `blocking` client.
+- Add TLS 1.3 support when using `native-tls` backend.
+- Fix redirect handling to strip sensitive headers when the scheme changes.
+- Fix HTTP/3 happy-eyeball connection creation.
+- Upgrade hickory-resolver to 0.26.
+
+## v0.13.3
+
+- Fix CertificateRevocationList parsing of PEM values.
+- Fix logging in resolver to only show host, not full URL.
+- Fix hickory-dns to fallback to a default if `/etc/resolv.conf` fails.
+- Fix HTTP/3 to handle `STOP_SENDING` as not an error.
+- Fix HTTP/3 pool to remove timed out QUIC connections.
+- Fix HTTP/3 connection establishment picking IPv4 and IPv6.
+- Upgrade rustls-platform-verifier.
+- (wasm) Only use wasm-bindgen on unknown-* targets.
+
 ## v0.13.2
 
 - Fix HTTP/2 and native-tls ALPN feature combinations.

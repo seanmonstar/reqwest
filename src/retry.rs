@@ -41,6 +41,9 @@ use std::time::Duration;
 
 use tower::retry::budget::{Budget as _, TpsBudget as Budget};
 
+#[cfg(docsrs)]
+pub use classify::ReqRep;
+
 /// Builder to configure retries
 ///
 /// Construct with [`for_host()`].
@@ -248,7 +251,7 @@ impl<B> tower::retry::Policy<Req, http::Response<B>, crate::Error> for Policy {
     }
 
     fn clone_request(&mut self, req: &Req) -> Option<Req> {
-        if self.retry_cnt > 0 && !self.scope.applies_to(req) {
+        if !self.scope.applies_to(req) {
             return None;
         }
         if self.retry_cnt >= self.max_retries_per_request {
@@ -393,30 +396,41 @@ mod classify {
         }
     }
 
+    /// A request/response result to inspect for possible retries.
+    ///
+    /// This is passed to a `classify` function.
     #[derive(Debug)]
     pub struct ReqRep<'a>(&'a super::Req, Result<http::StatusCode, &'a crate::Error>);
 
     impl ReqRep<'_> {
+        /// Access the request method.
         pub fn method(&self) -> &http::Method {
             self.0.method()
         }
 
+        /// Access the request URI.
         pub fn uri(&self) -> &http::Uri {
             self.0.uri()
         }
 
+        /// Access the response status, if it did not error.
         pub fn status(&self) -> Option<http::StatusCode> {
             self.1.ok()
         }
 
+        /// Access the error, if a response was not received.
         pub fn error(&self) -> Option<&(dyn std::error::Error + 'static)> {
             self.1.as_ref().err().map(|e| &**e as _)
         }
 
+        /// Classify this attempt as retryable.
         pub fn retryable(self) -> Action {
             Action::Retryable
         }
 
+        /// Classify this attempt as success.
+        ///
+        /// Even if it was a domain error, a "success" means it will not retry.
         pub fn success(self) -> Action {
             Action::Success
         }

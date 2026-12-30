@@ -22,8 +22,7 @@ jobs:
       - features
       - unstable
       - nightly
-      - msrv_default
-      - msrv_oldest
+      - msrv
       - android
       - wasm
       - docs
@@ -37,7 +36,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install rust
         uses: dtolnay/rust-toolchain@stable
@@ -74,7 +73,6 @@ jobs:
           - windows / stable-i686-msvc
           - windows / stable-aarch64-msvc
           - windows / stable-x86_64-gnu
-          - windows / stable-i686-gnu
           - "feat.: default-tls disabled"
           - "feat.: rustls"
           - "feat.: rustls-no-provider"
@@ -131,13 +129,6 @@ jobs:
             package_name: mingw-w64-x86_64-gcc
             mingw64_path: "C:\\msys64\\mingw64\\bin"
             aws_lc_sys_prebuilt_nasm: 1
-          - name: windows / stable-i686-gnu
-            os: windows-latest
-            rust: stable-i686-pc-windows-gnu
-            target: i686-pc-windows-gnu
-            features: "--no-default-features --features blocking,gzip,brotli,zstd,deflate,query,form,json,multipart,stream,native-tls,http2"
-            package_name: mingw-w64-i686-gcc
-            mingw64_path: "C:\\msys64\\mingw32\\bin"
 
           - name: "feat.: default-tls disabled"
             features: "--no-default-features"
@@ -184,7 +175,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install rust
         uses: dtolnay/rust-toolchain@master
@@ -192,7 +183,7 @@ jobs:
           toolchain: ${{ matrix.rust || 'stable' }}
           targets: ${{ matrix.target }}
 
-      - name: Add mingw-w64 to path for i686-gnu
+      - name: Add MinGW to PATH
         run: |
           echo "${{ matrix.mingw64_path }}" >> $GITHUB_PATH
           echo "C:\msys64\usr\bin" >> $GITHUB_PATH
@@ -235,7 +226,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -256,7 +247,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install rust
         uses: dtolnay/rust-toolchain@master
@@ -276,7 +267,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -296,7 +287,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install rust
         uses: dtolnay/rust-toolchain@nightly
@@ -310,57 +301,26 @@ jobs:
         run: |
           cargo clean
           cargo update -Z minimal-versions
-          cargo update -p proc-macro2 --precise 1.0.87
-          cargo update -p aws-lc-rs --precise 1.13.1
-          cargo update -p aws-lc-sys --precise 0.29.0
-          cargo update -p openssl-sys
-          cargo update -p openssl
+          # fix up deps of deps, which don't properly specify minimum versions
+          # hickory-proto -> prefix-trie
+          cargo update -p prefix-trie --precise 0.8.4
           cargo check
           cargo check --all-features
 
-  msrv_default:
-    name: MSRV Default
+  msrv:
+    name: MSRV
     needs: [style]
 
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
       - name: Resolve MSRV aware dependencies
-        run: cargo update
-        env:
-          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
-
-      # required by rustls-platform-verifier
-      - name: Install rust (1.71.0)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.71.0
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Downgrade rustls-platform-verifier
-        run: cargo update -p rustls-platform-verifier --precise 0.6.2
-
-      - name: Check
-        run: cargo check
-
-  msrv_oldest:
-    name: MSRV Oldest
-    needs: [style]
-
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Resolve MSRV aware dependencies
-        run: cargo update
+        run: |
+          cargo update
         env:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
 
@@ -376,7 +336,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check
-        run: cargo check --no-default-features --features="http2,charset,native-tls"
+        run: cargo check
 
   android:
     name: Android
@@ -386,7 +346,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install rust
         uses: dtolnay/rust-toolchain@stable
@@ -407,7 +367,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install rust
         uses: dtolnay/rust-toolchain@stable

@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use tower::Layer;
 use tower::Service;
 
+use super::body::BodySendError;
 use super::request::{Request, RequestBuilder};
 use super::response::Response;
 use super::wait;
@@ -297,6 +298,18 @@ impl ClientBuilder {
         self.with_inner(|inner| inner.deflate(enable))
     }
 
+    /// Disable all automatic response body decompression.
+    ///
+    /// This includes any decompression algorithms added in the future, regardless
+    /// of which optional features are enabled.
+    ///
+    /// An explicitly set `Accept-Encoding` request header is preserved and does
+    /// not enable decompression. Individual algorithms can be enabled again by
+    /// calling their respective methods after this method.
+    pub fn no_decompression(self) -> ClientBuilder {
+        self.with_inner(|inner| inner.no_decompression())
+    }
+
     /// Disable auto response body gzip decompression.
     ///
     /// This method exists even if the optional `gzip` feature is not enabled.
@@ -465,6 +478,16 @@ impl ClientBuilder {
         self.with_inner(|inner| inner.http1_allow_spaces_after_header_name_in_responses(value))
     }
 
+    /// Set the maximum number of headers accepted in an HTTP/1 response.
+    ///
+    /// When a response contains more headers than this value, it is rejected
+    /// with a parse error and the request fails.
+    ///
+    /// Default is 100.
+    pub fn http1_max_headers(self, max: usize) -> ClientBuilder {
+        self.with_inner(|inner| inner.http1_max_headers(max))
+    }
+
     /// Only use HTTP/1.
     pub fn http1_only(self) -> ClientBuilder {
         self.with_inner(|inner| inner.http1_only())
@@ -526,6 +549,61 @@ impl ClientBuilder {
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_max_header_list_size(self, max_header_size_bytes: u32) -> ClientBuilder {
         self.with_inner(|inner| inner.http2_max_header_list_size(max_header_size_bytes))
+    }
+
+    /// Sets the header table size to use for HTTP2.
+    ///
+    /// Passing `None` will do nothing.
+    ///
+    /// If not set, hyper will use a default.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_header_table_size(self, sz: impl Into<Option<u32>>) -> ClientBuilder {
+        self.with_inner(|inner| inner.http2_header_table_size(sz))
+    }
+
+    /// Sets the `SETTINGS_MAX_CONCURRENT_STREAMS` option for HTTP2 connections.
+    ///
+    /// Passing `None` will do nothing.
+    ///
+    /// The default value is determined by the `h2` crate.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_max_concurrent_streams(self, max: impl Into<Option<u32>>) -> ClientBuilder {
+        self.with_inner(|inner| inner.http2_max_concurrent_streams(max))
+    }
+
+    /// Sets an interval for HTTP2 Ping frames should be sent to keep a connection alive.
+    ///
+    /// Pass `None` to disable HTTP2 keep-alive.
+    /// Default is currently disabled.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_keep_alive_interval(self, interval: impl Into<Option<Duration>>) -> ClientBuilder {
+        self.with_inner(|inner| inner.http2_keep_alive_interval(interval))
+    }
+
+    /// Sets a timeout for receiving an acknowledgement of the keep-alive ping.
+    ///
+    /// If the ping is not acknowledged within the timeout, the connection will be closed.
+    /// Does nothing if `http2_keep_alive_interval` is disabled.
+    /// Default is currently disabled.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_keep_alive_timeout(self, timeout: Duration) -> ClientBuilder {
+        self.with_inner(|inner| inner.http2_keep_alive_timeout(timeout))
+    }
+
+    /// Sets whether HTTP2 keep-alive should apply while the connection is idle.
+    ///
+    /// If disabled, keep-alive pings are only sent while there are open request/responses streams.
+    /// If enabled, pings are also sent when no streams are active.
+    /// Does nothing if `http2_keep_alive_interval` is disabled.
+    /// Default is `false`.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_keep_alive_while_idle(self, enabled: bool) -> ClientBuilder {
+        self.with_inner(|inner| inner.http2_keep_alive_while_idle(enabled))
     }
 
     /// This requires the optional `http3` feature to be
@@ -642,6 +720,20 @@ impl ClientBuilder {
     /// Default is `true`.
     pub fn tcp_nodelay(self, enabled: bool) -> ClientBuilder {
         self.with_inner(move |inner| inner.tcp_nodelay(enabled))
+    }
+
+    /// Configure `SO_LINGER` on TCP connections.
+    ///
+    /// `None` uses the socket default. Zero resets the connection on close and
+    /// discards unsent data. A nonzero duration can delay close while pending
+    /// data is sent.
+    ///
+    /// It does not apply to Unix sockets, Windows named pipes, or HTTP/3.
+    pub fn tcp_linger<D>(self, val: D) -> ClientBuilder
+    where
+        D: Into<Option<Duration>>,
+    {
+        self.with_inner(move |inner| inner.tcp_linger(val))
     }
 
     /// Bind to a local IP Address.
@@ -944,6 +1036,23 @@ impl ClientBuilder {
     )]
     pub fn tls_sni(self, tls_sni: bool) -> ClientBuilder {
         self.with_inner(|inner| inner.tls_sni(tls_sni))
+    }
+
+    /// Controls if the SSLKEYLOGFILE environment variable is respected.
+    ///
+    /// When enabled, if the environment variable `SSLKEYLOGFILE` is present at runtime,
+    /// TLS keys will be logged to the file at the path described in the variable.
+    /// This can be used by end-users to allow debugging TLS connections.
+    ///
+    /// Defaults to `false`.
+    ///
+    /// # Optional
+    ///
+    /// This requires the `rustls(-...)` Cargo feature enabled.
+    #[cfg(feature = "__rustls")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rustls")))]
+    pub fn tls_sslkeylogfile(self, on: bool) -> ClientBuilder {
+        self.with_inner(|inner| inner.tls_sslkeylogfile(on))
     }
 
     /// Set the minimum required TLS version for connections.
@@ -1446,7 +1555,12 @@ impl ClientHandle {
         let result: Result<crate::Result<async_impl::Response>, wait::Waited<crate::Error>> =
             if let Some(body) = body {
                 let f = async move {
-                    body.send().await?;
+                    match body.send().await {
+                        // If hyper stopped taking the body, it's done with the
+                        // request, and `rx` has the response or hyper's error.
+                        Ok(()) | Err(BodySendError::RequestFinished) => {}
+                        Err(BodySendError::Read(err)) => return Err(err),
+                    }
                     rx.await.map_err(|_canceled| event_loop_panicked())
                 };
                 wait::timeout(f, timeout)

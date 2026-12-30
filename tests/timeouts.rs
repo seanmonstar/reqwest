@@ -88,28 +88,74 @@ async fn connect_timeout() {
     assert!(err.is_connect() && err.is_timeout());
 }
 
+struct PendingResolver;
+
+impl reqwest::dns::Resolve for PendingResolver {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(std::future::pending())
+    }
+}
+
 #[tokio::test]
 async fn request_connect_timeout() {
-    let _ = env_logger::try_init();
-
     let client = reqwest::Client::builder()
+        .dns_resolver(std::sync::Arc::new(PendingResolver))
         .connect_timeout(Duration::from_secs(5))
         .no_proxy()
         .build()
         .unwrap();
 
-    let url = "http://192.0.2.1:81/slow";
-
-    let res = client
-        .get(url)
-        .connect_timeout(Duration::from_millis(100))
-        .timeout(Duration::from_millis(1000))
+    let err = client
+        .get("http://pending.invalid/")
+        .connect_timeout(Duration::from_millis(50))
+        .timeout(Duration::from_secs(2))
         .send()
-        .await;
-
-    let err = res.unwrap_err();
+        .await
+        .unwrap_err();
 
     assert!(err.is_connect() && err.is_timeout());
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+fn blocking_request_connect_timeout() {
+    let client = reqwest::blocking::Client::builder()
+        .dns_resolver(std::sync::Arc::new(PendingResolver))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let err = client
+        .get("http://pending.invalid/")
+        .connect_timeout(Duration::from_millis(50))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .unwrap_err();
+
+    assert!(err.is_connect() && err.is_timeout());
+}
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn http3_request_connect_timeout() {
+    let client = reqwest::Client::builder()
+        .http3_prior_knowledge()
+        .dns_resolver(std::sync::Arc::new(PendingResolver))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let request = client
+        .get("https://pending.invalid/")
+        .version(http::Version::HTTP_3)
+        .connect_timeout(Duration::from_millis(50))
+        .send();
+
+    let err = tokio::time::timeout(Duration::from_secs(2), request)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(err.is_timeout());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -301,6 +347,46 @@ async fn read_timeout_allows_slow_response_body() {
     let body = res.text().await.expect("body text");
 
     assert_eq!(body, "012");
+}
+
+#[tokio::test]
+async fn read_timeout_ignores_time_between_reads() {
+    let _ = env_logger::try_init();
+
+    let server = server::http(move |_req| async { http::Response::new("Hello".into()) });
+
+    let client = reqwest::Client::builder()
+        .read_timeout(Duration::from_millis(100))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let url = format!("http://{}/pause", server.addr());
+    let mut res = client.get(&url).send().await.expect("Failed to get");
+    assert_eq!(res.chunk().await.unwrap().unwrap(), "Hello");
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(res.chunk().await.expect("read after pause").is_none());
+}
+
+/// Tests that a big [`Duration`] does not overflow the system clock
+/// and instead behaves as if no timeout was set (the request completes normally).
+#[cfg(feature = "blocking")]
+#[test]
+fn big_timeout_duration_does_not_overflow() {
+    let _ = env_logger::try_init();
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::MAX)
+        .build()
+        .unwrap();
+
+    let server = server::http(move |_req| async { http::Response::default() });
+
+    let url = format!("http://{}/max-timeout", server.addr());
+    let res = client.get(&url).send().expect("request should succeed");
+
+    assert!(res.status().is_success());
 }
 
 /// Tests that internal client future cancels when the oneshot channel

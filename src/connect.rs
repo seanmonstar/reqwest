@@ -10,11 +10,12 @@ use hyper_util::rt::TokioIo;
 #[cfg(feature = "__native-tls")]
 use native_tls_crate::{TlsConnector, TlsConnectorBuilder};
 use pin_project_lite::pin_project;
-use tower::util::{BoxCloneSyncServiceLayer, MapRequestLayer};
+use tower::util::BoxCloneSyncServiceLayer;
+#[cfg(feature = "__tls")]
+use tower::ServiceExt;
 use tower::{util::BoxCloneSyncService, ServiceBuilder};
 use tower_service::Service;
 
-use std::cell::Cell;
 use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::IpAddr;
@@ -34,13 +35,21 @@ use sealed::{Conn, Unnameable};
 
 pub(crate) type HttpConnector = hyper_util::client::legacy::connect::HttpConnector<DynResolver>;
 
+tokio::task_local! {
+    pub(crate) static REQUEST_CONNECT_TIMEOUT: Option<Duration>;
+}
+
+pub(crate) fn request_connect_timeout() -> Option<Duration> {
+    REQUEST_CONNECT_TIMEOUT.try_with(|t| *t).ok().flatten()
+}
+
 #[derive(Clone)]
 pub(crate) enum Connector {
     // base service, with or without an embedded timeout
-    Simple(ConnectorService),
+    Simple(ConnectorService, Option<Duration>),
     // at least one custom layer along with maybe an outer timeout layer
     // from `builder.connect_timeout()`
-    WithLayers(BoxCloneSyncService<Unnameable, Conn, BoxError>),
+    WithLayers(BoxedConnectorService, Option<Duration>),
 }
 
 impl Service<Uri> for Connector {
@@ -50,15 +59,25 @@ impl Service<Uri> for Connector {
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         match self {
-            Connector::Simple(service) => service.poll_ready(cx),
-            Connector::WithLayers(service) => service.poll_ready(cx),
+            Connector::Simple(..) => Poll::Ready(Ok(())),
+            Connector::WithLayers(service, _) => service.poll_ready(cx),
         }
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
+        let request_timeout = request_connect_timeout();
+        let request = Unnameable(dst, request_timeout);
         match self {
-            Connector::Simple(service) => service.call(dst),
-            Connector::WithLayers(service) => service.call(Unnameable(dst)),
+            Connector::Simple(service, default) => {
+                service.connect(request, request_timeout.or(*default))
+            }
+            Connector::WithLayers(service, default) => {
+                let fut = service.call(request);
+                match request_timeout.or(*default) {
+                    Some(timeout) => Box::pin(with_timeout(fut, Some(timeout))),
+                    None => fut,
+                }
+            }
         }
     }
 }
@@ -67,71 +86,6 @@ pub(crate) type BoxedConnectorService = BoxCloneSyncService<Unnameable, Conn, Bo
 
 pub(crate) type BoxedConnectorLayer =
     BoxCloneSyncServiceLayer<BoxedConnectorService, Unnameable, Conn, BoxError>;
-
-thread_local! {
-    static REQUEST_CONNECT_TIMEOUT: Cell<Option<Duration>> = const { Cell::new(None) };
-}
-
-pub(crate) fn with_connect_timeout_override<T>(
-    timeout: Option<Duration>,
-    f: impl FnOnce() -> T,
-) -> T {
-    struct Restore<'a> {
-        slot: &'a Cell<Option<Duration>>,
-        previous: Option<Duration>,
-    }
-
-    impl Drop for Restore<'_> {
-        fn drop(&mut self) {
-            self.slot.set(self.previous);
-        }
-    }
-
-    REQUEST_CONNECT_TIMEOUT.with(|slot| {
-        let previous = slot.replace(timeout);
-        let _restore = Restore { slot, previous };
-        f()
-    })
-}
-
-fn effective_connect_timeout(default_timeout: Option<Duration>) -> Option<Duration> {
-    REQUEST_CONNECT_TIMEOUT.with(|slot| slot.get().or(default_timeout))
-}
-
-#[derive(Clone)]
-struct ConnectTimeoutService<S> {
-    inner: S,
-    default_timeout: Option<Duration>,
-}
-
-impl<S> ConnectTimeoutService<S> {
-    fn new(inner: S, default_timeout: Option<Duration>) -> Self {
-        Self {
-            inner,
-            default_timeout,
-        }
-    }
-}
-
-impl<S, Req> Service<Req> for ConnectTimeoutService<S>
-where
-    S: Service<Req, Response = Conn, Error = BoxError> + Clone + Send + Sync + 'static,
-    S::Future: Send + 'static,
-    Req: Send + 'static,
-{
-    type Response = Conn;
-    type Error = BoxError;
-    type Future = Connecting;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, req: Req) -> Self::Future {
-        let timeout = effective_connect_timeout(self.default_timeout);
-        Box::pin(with_timeout(self.inner.call(req), timeout))
-    }
-}
 
 pub(crate) struct ConnectorBuilder {
     inner: Inner,
@@ -156,18 +110,16 @@ impl ConnectorBuilder {
     pub(crate) fn build(self, layers: Vec<BoxedConnectorLayer>) -> Connector
 where {
         // construct the inner tower service
-        let mut base_service = ConnectorService {
+        let base_service = ConnectorService {
             inner: self.inner,
             proxies: self.proxies,
             verbose: self.verbose,
-            connect_timeout: self.timeout,
             #[cfg(feature = "__tls")]
             nodelay: self.nodelay,
             #[cfg(feature = "__tls")]
             tls_info: self.tls_info,
             #[cfg(feature = "__tls")]
             user_agent: self.user_agent,
-            simple_timeout: None,
             #[cfg(feature = "socks")]
             resolver: self.resolver.unwrap_or_else(DynResolver::gai),
             #[cfg(unix)]
@@ -176,42 +128,23 @@ where {
             windows_named_pipe: self.windows_named_pipe,
         };
 
-        #[cfg(unix)]
-        if base_service.unix_socket.is_some() && !base_service.proxies.is_empty() {
-            base_service.proxies = Default::default();
-            log::trace!("unix_socket() set, proxies are ignored");
-        }
-        #[cfg(target_os = "windows")]
-        if base_service.windows_named_pipe.is_some() && !base_service.proxies.is_empty() {
-            base_service.proxies = Default::default();
-            log::trace!("windows_named_pipe() set, proxies are ignored");
-        }
-
         if layers.is_empty() {
             // we have no user-provided layers, only use concrete types
-            base_service.simple_timeout = self.timeout;
-            return Connector::Simple(base_service);
+            return Connector::Simple(base_service, self.timeout);
         }
 
-        // otherwise we have user provided layers
-        // so we need type erasure all the way through
-        // as well as mapping the unnameable type of the layers back to Uri for the inner service
-        let unnameable_service = ServiceBuilder::new()
-            .layer(MapRequestLayer::new(|request: Unnameable| request.0))
-            .service(base_service);
-        let mut service = BoxCloneSyncService::new(unnameable_service);
+        let mut service = BoxCloneSyncService::new(tower::service_fn(move |request| {
+            base_service.connect(request, None)
+        }));
 
         for layer in layers {
             service = ServiceBuilder::new().layer(layer).service(service);
         }
 
-        let service = ConnectTimeoutService::new(service, self.timeout);
         let service = ServiceBuilder::new()
             .map_err(|error: BoxError| cast_to_internal_error(error))
             .service(service);
-        let service = BoxCloneSyncService::new(service);
-
-        Connector::WithLayers(service)
+        Connector::WithLayers(BoxCloneSyncService::new(service), self.timeout)
     }
 
     #[cfg(not(feature = "__tls"))]
@@ -465,6 +398,17 @@ where {
         self.verbose.0 = enabled;
     }
 
+    pub(crate) fn set_linger(&mut self, dur: Option<Duration>) {
+        match &mut self.inner {
+            #[cfg(feature = "__native-tls")]
+            Inner::NativeTls(http, _tls) => http.set_linger(dur),
+            #[cfg(feature = "__rustls")]
+            Inner::RustlsTls { http, .. } => http.set_linger(dur),
+            #[cfg(not(feature = "__tls"))]
+            Inner::Http(http) => http.set_linger(dur),
+        }
+    }
+
     pub(crate) fn set_keepalive(&mut self, dur: Option<Duration>) {
         match &mut self.inner {
             #[cfg(feature = "__native-tls")]
@@ -532,12 +476,6 @@ pub(crate) struct ConnectorService {
     inner: Inner,
     proxies: Arc<Vec<ProxyMatcher>>,
     verbose: verbose::Wrapper,
-    connect_timeout: Option<Duration>,
-    /// When there is a single timeout layer and no other layers,
-    /// we embed it directly inside our base Service::call().
-    /// This lets us avoid an extra `Box::pin` indirection layer
-    /// since `tokio::time::Timeout` is `Unpin`
-    simple_timeout: Option<Duration>,
     #[cfg(feature = "__tls")]
     nodelay: bool,
     #[cfg(feature = "__tls")]
@@ -568,7 +506,6 @@ enum Inner {
 }
 
 impl Inner {
-    #[cfg(feature = "socks")]
     fn get_http_connector(&mut self) -> &mut crate::connect::HttpConnector {
         match self {
             #[cfg(feature = "__native-tls")]
@@ -582,10 +519,6 @@ impl Inner {
 }
 
 impl ConnectorService {
-    fn request_connect_timeout(&self) -> Option<Duration> {
-        effective_connect_timeout(self.connect_timeout)
-    }
-
     #[cfg(feature = "socks")]
     async fn connect_socks(mut self, dst: Uri, proxy: Intercepted) -> Result<Conn, BoxError> {
         let dns = match proxy.uri().scheme_str() {
@@ -595,12 +528,10 @@ impl ConnectorService {
                 unreachable!("connect_socks is only called for socks proxies");
             }
         };
-        let connect_timeout = self.request_connect_timeout();
 
         match &mut self.inner {
             #[cfg(feature = "__native-tls")]
             Inner::NativeTls(http, tls) => {
-                http.set_connect_timeout(connect_timeout);
                 if dst.scheme() == Some(&Scheme::HTTPS) {
                     let host = dst.host().ok_or("no host in url")?.to_string();
                     let conn = socks::connect(proxy, dst, dns, &self.resolver, http).await?;
@@ -618,7 +549,6 @@ impl ConnectorService {
             }
             #[cfg(feature = "__rustls")]
             Inner::RustlsTls { http, tls, .. } => {
-                http.set_connect_timeout(connect_timeout);
                 if dst.scheme() == Some(&Scheme::HTTPS) {
                     use std::convert::TryFrom;
                     use tokio_rustls::TlsConnector as RustlsConnector;
@@ -644,7 +574,6 @@ impl ConnectorService {
             }
             #[cfg(not(feature = "__tls"))]
             Inner::Http(http) => {
-                http.set_connect_timeout(connect_timeout);
                 let conn = socks::connect(proxy, dst, dns, &self.resolver, http).await?;
                 return Ok(Conn {
                     inner: self.verbose.wrap(TokioIo::new(conn)),
@@ -656,7 +585,6 @@ impl ConnectorService {
 
         let resolver = &self.resolver;
         let http = self.inner.get_http_connector();
-        http.set_connect_timeout(connect_timeout);
         socks::connect(proxy, dst, dns, resolver, http)
             .await
             .map(|tcp| Conn {
@@ -664,15 +592,12 @@ impl ConnectorService {
                 is_proxy: false,
                 tls_info: false,
             })
-            .map_err(Into::into)
     }
 
     async fn connect_with_maybe_proxy(self, dst: Uri, is_proxy: bool) -> Result<Conn, BoxError> {
-        let connect_timeout = self.request_connect_timeout();
         match self.inner {
             #[cfg(not(feature = "__tls"))]
             Inner::Http(mut http) => {
-                http.set_connect_timeout(connect_timeout);
                 let io = http.call(dst).await?;
                 Ok(Conn {
                     inner: self.verbose.wrap(io),
@@ -683,7 +608,6 @@ impl ConnectorService {
             #[cfg(feature = "__native-tls")]
             Inner::NativeTls(http, tls) => {
                 let mut http = http.clone();
-                http.set_connect_timeout(connect_timeout);
 
                 // Disable Nagle's algorithm for TLS handshake
                 //
@@ -722,8 +646,7 @@ impl ConnectorService {
             }
             #[cfg(feature = "__rustls")]
             Inner::RustlsTls { http, tls, .. } => {
-                let mut http = http.clone();
-                http.set_connect_timeout(connect_timeout);
+                let mut http = http;
 
                 // Disable Nagle's algorithm for TLS handshake
                 //
@@ -732,7 +655,7 @@ impl ConnectorService {
                     http.set_nodelay(true);
                 }
 
-                let mut http = hyper_rustls::HttpsConnector::from((http, tls.clone()));
+                let mut http = hyper_rustls::HttpsConnector::from((http, tls));
                 let io = http.call(dst).await?;
 
                 if let hyper_rustls::MaybeHttpsStream::Https(stream) = io {
@@ -821,7 +744,7 @@ impl ConnectorService {
             }
             #[cfg(feature = "__rustls")]
             Inner::RustlsTls { tls, .. } => {
-                let mut http = hyper_rustls::HttpsConnector::from((svc, tls.clone()));
+                let mut http = hyper_rustls::HttpsConnector::from((svc, tls));
                 let io = http.call(dst).await?;
 
                 if let hyper_rustls::MaybeHttpsStream::Https(stream) = io {
@@ -843,7 +766,6 @@ impl ConnectorService {
 
     async fn connect_via_proxy(self, dst: Uri, proxy: Intercepted) -> Result<Conn, BoxError> {
         log::debug!("proxy({proxy:?}) intercepts '{:?}'", dst.host());
-        let connect_timeout = self.request_connect_timeout();
 
         #[cfg(feature = "socks")]
         match proxy.uri().scheme_str().ok_or("proxy scheme expected")? {
@@ -858,7 +780,7 @@ impl ConnectorService {
         let auth = proxy.basic_auth().cloned();
 
         #[cfg(feature = "__tls")]
-        let misc = proxy.custom_headers().clone();
+        let misc = proxy.custom_headers();
 
         match &self.inner {
             #[cfg(feature = "__native-tls")]
@@ -866,12 +788,16 @@ impl ConnectorService {
                 if dst.scheme() == Some(&Scheme::HTTPS) {
                     log::trace!("tunneling HTTPS over proxy");
                     let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
-                    let mut http = http.clone();
-                    http.set_connect_timeout(connect_timeout);
-                    let inner = hyper_tls::HttpsConnector::from((http, tls_connector.clone()));
+                    let inner =
+                        hyper_tls::HttpsConnector::from((http.clone(), tls_connector.clone()))
+                            .map_err(move |original_err| {
+                                proxy_connect_error(&proxy_dst, original_err)
+                            });
                     // TODO: we could cache constructing this
-                    let mut tunnel =
-                        hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy_dst, inner);
+                    let mut tunnel = hyper_util::client::legacy::connect::proxy::Tunnel::new(
+                        proxy.uri().clone(),
+                        inner,
+                    );
                     if let Some(auth) = auth {
                         tunnel = tunnel.with_auth(auth);
                     }
@@ -912,12 +838,14 @@ impl ConnectorService {
                     use tokio_rustls::TlsConnector as RustlsConnector;
 
                     log::trace!("tunneling HTTPS over proxy");
-                    let mut http = http.clone();
-                    http.set_connect_timeout(connect_timeout);
-                    let inner = hyper_rustls::HttpsConnector::from((http, tls_proxy.clone()));
+                    let http = http.clone();
+                    let inner = hyper_rustls::HttpsConnector::from((http, tls_proxy.clone()))
+                        .map_err(move |original_err| proxy_connect_error(&proxy_dst, original_err));
                     // TODO: we could cache constructing this
-                    let mut tunnel =
-                        hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy_dst, inner);
+                    let mut tunnel = hyper_util::client::legacy::connect::proxy::Tunnel::new(
+                        proxy.uri().clone(),
+                        inner,
+                    );
                     if let Some(auth) = auth {
                         tunnel = tunnel.with_auth(auth);
                     }
@@ -952,7 +880,9 @@ impl ConnectorService {
             Inner::Http(_) => (),
         }
 
-        self.connect_with_maybe_proxy(proxy_dst, true).await
+        self.connect_with_maybe_proxy(proxy_dst, true)
+            .await
+            .map_err(|original_err| proxy_connect_error(proxy.uri(), original_err))
     }
 
     #[cfg(any(unix, target_os = "windows"))]
@@ -965,7 +895,58 @@ impl ConnectorService {
     }
 }
 
-async fn with_timeout<T, F>(f: F, timeout: Option<Duration>) -> Result<T, BoxError>
+#[derive(Debug)]
+pub(crate) struct ProxyError {
+    pub(crate) url: crate::Url,
+    source: BoxError,
+}
+
+impl std::fmt::Display for ProxyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to connect to proxy ({})", self.url)
+    }
+}
+
+impl std::error::Error for ProxyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.source)
+    }
+}
+
+/// Redact credentials before adding the proxy address to the connection error.
+/// For example, report `http://user:secret@proxy:8080` as `http://proxy:8080`.
+/// If the redacted address doesn't parse as a URL, omit the address entirely.
+fn proxy_connect_error(uri: &http::Uri, source: BoxError) -> BoxError {
+    let url = uri
+        .scheme()
+        .zip(uri.authority())
+        .and_then(|(scheme, authority)| {
+            let host_port = authority.as_str().rsplit('@').next()?;
+            crate::Url::parse(&format!("{scheme}://{host_port}")).ok()
+        });
+    match url {
+        Some(url) => Box::new(ProxyError { url, source }),
+        None => source,
+    }
+}
+
+#[test]
+fn proxy_error_omits_password_suffix_after_unescaped_at() {
+    let matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+        .https("http://user:password@secret-suffix@proxy.example:8080")
+        .build_strict()
+        .unwrap();
+    let proxy = matcher
+        .intercept(&"https://example.org/".parse().unwrap())
+        .unwrap();
+    let err = proxy_connect_error(proxy.uri(), "connection refused".into());
+    assert_eq!(
+        err.to_string(),
+        "failed to connect to proxy (http://proxy.example:8080/)"
+    );
+}
+
+pub(crate) async fn with_timeout<T, F>(f: F, timeout: Option<Duration>) -> Result<T, BoxError>
 where
     F: Future<Output = Result<T, BoxError>>,
 {
@@ -980,24 +961,26 @@ where
     }
 }
 
-impl Service<Uri> for ConnectorService {
-    type Response = Conn;
-    type Error = BoxError;
-    type Future = Connecting;
-
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, dst: Uri) -> Self::Future {
+impl ConnectorService {
+    fn connect(
+        &self,
+        Unnameable(dst, request_timeout): Unnameable,
+        timeout: Option<Duration>,
+    ) -> Connecting {
         log::debug!("starting new connection '{:?}'", dst.host());
-        let timeout = effective_connect_timeout(self.simple_timeout);
+        let mut connector = self.clone();
+        if request_timeout.is_some() {
+            connector
+                .inner
+                .get_http_connector()
+                .set_connect_timeout(request_timeout);
+        }
 
         // Local transports (UDS, Windows Named Pipes) skip proxies
         #[cfg(any(unix, target_os = "windows"))]
         if self.should_use_local_transport() {
             return Box::pin(with_timeout(
-                self.clone().connect_local_transport(dst),
+                connector.connect_local_transport(dst),
                 timeout,
             ));
         }
@@ -1005,14 +988,14 @@ impl Service<Uri> for ConnectorService {
         for prox in self.proxies.iter() {
             if let Some(intercepted) = prox.intercept(&dst) {
                 return Box::pin(with_timeout(
-                    self.clone().connect_via_proxy(dst, intercepted),
+                    connector.connect_via_proxy(dst, intercepted),
                     timeout,
                 ));
             }
         }
 
         Box::pin(with_timeout(
-            self.clone().connect_with_maybe_proxy(dst, false),
+            connector.connect_with_maybe_proxy(dst, false),
             timeout,
         ))
     }
@@ -1048,7 +1031,10 @@ impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<tokio::net::
             .ok()
             .flatten()
             .and_then(|c| c.to_der().ok());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
     }
 }
 
@@ -1065,7 +1051,10 @@ impl TlsInfoFactory
             .ok()
             .flatten()
             .and_then(|c| c.to_der().ok());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
     }
 }
 
@@ -1082,13 +1071,18 @@ impl TlsInfoFactory for hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::TcpStrea
 #[cfg(feature = "__rustls")]
 impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::net::TcpStream>>> {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let peer_certificate = self
-            .get_ref()
-            .1
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|c| c.to_vec());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
     }
 }
 
@@ -1099,13 +1093,18 @@ impl TlsInfoFactory
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let peer_certificate = self
-            .get_ref()
-            .1
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|c| c.to_vec());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
     }
 }
 
@@ -1139,7 +1138,10 @@ impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<tokio::net::
             .ok()
             .flatten()
             .and_then(|c| c.to_der().ok());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
     }
 }
 
@@ -1157,7 +1159,10 @@ impl TlsInfoFactory
             .ok()
             .flatten()
             .and_then(|c| c.to_der().ok());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
     }
 }
 
@@ -1176,13 +1181,18 @@ impl TlsInfoFactory for hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::UnixStre
 #[cfg(unix)]
 impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::net::UnixStream>>> {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let peer_certificate = self
-            .get_ref()
-            .1
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|c| c.to_vec());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
     }
 }
 
@@ -1194,13 +1204,18 @@ impl TlsInfoFactory
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let peer_certificate = self
-            .get_ref()
-            .1
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|c| c.to_vec());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
     }
 }
 
@@ -1239,7 +1254,10 @@ impl TlsInfoFactory
             .ok()
             .flatten()
             .and_then(|c| c.to_der().ok());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
     }
 }
 
@@ -1259,7 +1277,10 @@ impl TlsInfoFactory
             .ok()
             .flatten()
             .and_then(|c| c.to_der().ok());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
     }
 }
 
@@ -1284,13 +1305,18 @@ impl TlsInfoFactory
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let peer_certificate = self
-            .get_ref()
-            .1
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|c| c.to_vec());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
     }
 }
 
@@ -1306,13 +1332,18 @@ impl TlsInfoFactory
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let peer_certificate = self
-            .get_ref()
-            .1
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|c| c.to_vec());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
     }
 }
 
@@ -1351,7 +1382,7 @@ type BoxConn = Box<dyn AsyncConnWithInfo>;
 pub(crate) mod sealed {
     use super::*;
     #[derive(Debug)]
-    pub struct Unnameable(pub(super) Uri);
+    pub struct Unnameable(pub(super) Uri, pub(super) Option<Duration>);
 
     pin_project! {
         /// Note: the `is_proxy` member means *is plain text HTTP proxy*.
@@ -1920,7 +1951,7 @@ mod socks {
         dns_mode: DnsResolve,
         resolver: &crate::dns::DynResolver,
         http_connector: &mut crate::connect::HttpConnector,
-    ) -> Result<TcpStream, SocksProxyError> {
+    ) -> Result<TcpStream, BoxError> {
         let https = dst.scheme() == Some(&Scheme::HTTPS);
         let original_host = dst.host().ok_or(SocksProxyError::SocksNoHostInUrl)?;
         let mut host = original_host.to_owned();
@@ -1963,9 +1994,12 @@ mod socks {
         match proxy.uri().scheme_str() {
             Some("socks4") | Some("socks4a") => {
                 let mut svc = SocksV4::new(proxy_uri, http_connector);
-                let stream = Service::call(&mut svc, dst_uri)
-                    .await
-                    .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
+                let stream = Service::call(&mut svc, dst_uri).await.map_err(|e| {
+                    super::proxy_connect_error(
+                        proxy.uri(),
+                        Box::new(SocksProxyError::SocksConnect(e.into())),
+                    )
+                })?;
                 Ok(stream.into_inner())
             }
             Some("socks5") | Some("socks5h") => {
@@ -1975,9 +2009,12 @@ mod socks {
                 } else {
                     SocksV5::new(proxy_uri, http_connector)
                 };
-                let stream = Service::call(&mut svc, dst_uri)
-                    .await
-                    .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
+                let stream = Service::call(&mut svc, dst_uri).await.map_err(|e| {
+                    super::proxy_connect_error(
+                        proxy.uri(),
+                        Box::new(SocksProxyError::SocksConnect(e.into())),
+                    )
+                })?;
                 Ok(stream.into_inner())
             }
             _ => unreachable!(),

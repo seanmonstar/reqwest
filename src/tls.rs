@@ -42,6 +42,28 @@
 //! This backend uses the [rustls][] crate, a TLS library written in Rust.
 //!
 //! [rustls]: https://crates.io/crates/rustls
+//!
+//! ## rustls-no-provider
+//!
+//! Like `rustls`, but without a built-in crypto provider. This is useful when
+//! you want to supply your own [rustls CryptoProvider][], for example to use
+//! [ring][] instead of the default `aws-lc-rs`.
+//!
+//! **You must install a crypto provider before building a `Client`.** If none
+//! is installed the client will panic at construction time. Install one via
+//! [`CryptoProvider::install_default`][]:
+//!
+//! ```rust,ignore
+//! rustls::crypto::ring::default_provider()
+//!     .install_default()
+//!     .expect("Failed to install rustls crypto provider");
+//!
+//! let client = reqwest::Client::new();
+//! ```
+//!
+//! [rustls CryptoProvider]: https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html
+//! [ring]: https://crates.io/crates/ring
+//! [`CryptoProvider::install_default`]: https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html#method.install_default
 
 #[cfg(feature = "__rustls")]
 use rustls::{
@@ -545,7 +567,7 @@ impl Version {
             InnerVersion::Tls1_0 => Some(native_tls_crate::Protocol::Tlsv10),
             InnerVersion::Tls1_1 => Some(native_tls_crate::Protocol::Tlsv11),
             InnerVersion::Tls1_2 => Some(native_tls_crate::Protocol::Tlsv12),
-            InnerVersion::Tls1_3 => None,
+            InnerVersion::Tls1_3 => Some(native_tls_crate::Protocol::Tlsv13),
         }
     }
 
@@ -767,6 +789,7 @@ impl ServerCertVerifier for IgnoreHostname {
 #[derive(Clone)]
 pub struct TlsInfo {
     pub(crate) peer_certificate: Option<Vec<u8>>,
+    pub(crate) version: Option<Version>,
 }
 
 impl TlsInfo {
@@ -774,11 +797,21 @@ impl TlsInfo {
     pub fn peer_certificate(&self) -> Option<&[u8]> {
         self.peer_certificate.as_ref().map(|der| &der[..])
     }
+
+    /// Get the TLS protocol version negotiated with the peer.
+    ///
+    /// Returns `None` if the TLS backend cannot report it. The `native-tls`
+    /// backend never reports a version.
+    pub fn version(&self) -> Option<Version> {
+        self.version
+    }
 }
 
 impl std::fmt::Debug for TlsInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.debug_struct("TlsInfo").finish()
+        f.debug_struct("TlsInfo")
+            .field("version", &self.version)
+            .finish()
     }
 }
 

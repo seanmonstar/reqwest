@@ -161,7 +161,6 @@ impl Request {
         };
         let mut req = Request::new(self.method().clone(), self.url().clone());
         *req.timeout_mut() = self.timeout().copied();
-        *req.connect_timeout_mut() = self.connect_timeout().copied();
         *req.headers_mut() = self.headers().clone();
         *req.version_mut() = self.version();
         *req.extensions_mut() = self.extensions().clone();
@@ -473,6 +472,10 @@ impl RequestBuilder {
     }
 
     /// Send a JSON body.
+    ///
+    /// Serializes the value to JSON and sets resulting bytes as the body.
+    ///
+    /// Sets Content-Type header to application/json unless the header is already set.
     ///
     /// # Optional
     ///

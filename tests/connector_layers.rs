@@ -53,28 +53,84 @@ async fn non_op_layer_with_timeout() {
     assert!(err.is_connect() && err.is_timeout());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn request_connect_timeout_overrides_client_timeout_with_layers() {
-    let _ = env_logger::try_init();
-
-    let server = server::http(move |_req| async { http::Response::default() });
-
+    let server = server::http(|_| async { http::Response::default() });
     let client = reqwest::Client::builder()
-        .connector_layer(DelayLayer::new(Duration::from_millis(100)))
+        .connector_layer(DelayLayer::new(Duration::from_millis(200)))
         .connect_timeout(Duration::from_millis(50))
+        .pool_max_idle_per_host(0)
         .no_proxy()
         .build()
         .unwrap();
 
     let url = format!("http://{}", server.addr());
-    let res = client
-        .get(url)
-        .connect_timeout(Duration::from_millis(200))
-        .send()
-        .await;
+    let (normal, extended) = tokio::join!(
+        client.get(&url).send(),
+        client
+            .get(&url)
+            .connect_timeout(Duration::from_secs(2))
+            .send()
+    );
 
-    assert!(res.is_ok());
+    let err = normal.unwrap_err();
+    assert!(err.is_connect() && err.is_timeout());
+    assert_eq!(extended.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn request_connect_timeout_reuses_connection_and_allows_slow_response() {
+    let server = server::http(|req| async move {
+        if req.uri().path() == "/slow" {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        http::Response::default()
+    });
+    let client = reqwest::Client::builder()
+        .connector_layer(DelayLayer::new(Duration::from_millis(150)))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let url = format!("http://{}", server.addr());
+    client
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+
+    let response = client
+        .get(format!("{url}/slow"))
+        .connect_timeout(Duration::from_millis(50))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn request_connect_timeout_wraps_spawned_layer() {
+    let server = server::http(|_| async { http::Response::default() });
+    let client = reqwest::Client::builder()
+        .connector_layer(DelayLayer::new(Duration::from_millis(200)))
+        .connector_layer(tower::util::MapFutureLayer::new(|future| async move {
+            tokio::spawn(future).await.unwrap()
+        }))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let err = client
+        .get(format!("http://{}", server.addr()))
+        .connect_timeout(Duration::from_millis(50))
+        .send()
+        .await
+        .unwrap_err();
+
+    assert!(err.is_connect() && err.is_timeout());
 }
 
 #[cfg(not(target_arch = "wasm32"))]

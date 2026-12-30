@@ -207,6 +207,66 @@ async fn body_pipe_response() {
     assert_eq!(res2.status(), reqwest::StatusCode::OK);
 }
 
+struct FailingResolver;
+
+impl reqwest::dns::Resolve for FailingResolver {
+    fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async { Err("simulated resolver failure".into()) })
+    }
+}
+
+#[tokio::test]
+async fn dns_resolution_failure_is_dns_error() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(std::sync::Arc::new(FailingResolver))
+        .build()
+        .expect("client builder");
+
+    let err = client
+        .get("http://does.not.resolve.invalid/")
+        .send()
+        .await
+        .expect_err("request should fail during resolution");
+
+    assert!(err.is_dns(), "expected a DNS error, got: {err:?}");
+    // DNS errors are a refinement of connect errors.
+    assert!(err.is_connect(), "expected is_connect() to also be true");
+    assert!(err.proxy_url().is_none());
+}
+
+#[cfg(feature = "__tls")]
+#[tokio::test]
+async fn proxy_dns_error_includes_proxy_endpoint() {
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::https("http://user:secret@proxy.invalid:8080").unwrap())
+        .dns_resolver(std::sync::Arc::new(FailingResolver))
+        .build()
+        .unwrap();
+
+    let destination = "https://example.org/";
+    let err = client.get(destination).send().await.unwrap_err();
+    assert!(err.is_dns());
+    assert!(err.is_connect());
+    assert_eq!(err.url().unwrap().as_str(), destination);
+    assert_eq!(
+        err.proxy_url().unwrap().as_str(),
+        "http://proxy.invalid:8080/"
+    );
+
+    let causes = support::error::inspect(err);
+    let expected = [
+        "failed to connect to proxy (http://proxy.invalid:8080/)",
+        "dns error",
+    ];
+    assert!(
+        causes.windows(expected.len()).any(|pair| pair == expected),
+        "{causes:?}"
+    );
+}
+
 #[tokio::test]
 async fn overridden_dns_resolution_with_gai() {
     let _ = env_logger::builder().is_test(true).try_init();
@@ -492,6 +552,51 @@ async fn test_tls_info() {
     assert!(tls_info.is_none());
 }
 
+#[cfg(all(feature = "__rustls", not(feature = "rustls-no-provider")))]
+#[tokio::test]
+async fn test_tls_info_version_rustls() {
+    let resp = reqwest::Client::builder()
+        .tls_backend_rustls()
+        .tls_info(true)
+        .build()
+        .expect("client builder")
+        .get("https://google.com")
+        .send()
+        .await
+        .expect("response");
+    let tls_info = resp
+        .extensions()
+        .get::<reqwest::tls::TlsInfo>()
+        .expect("tls info");
+    let version = tls_info.version().expect("negotiated version");
+    assert!(
+        version >= reqwest::tls::Version::TLS_1_2,
+        "negotiated {version:?}"
+    );
+}
+
+// native-tls cannot report the negotiated version, so it stays `None` even
+// though the rest of the `TlsInfo` is populated.
+#[cfg(feature = "__native-tls")]
+#[tokio::test]
+async fn test_tls_info_version_native_tls() {
+    let resp = reqwest::Client::builder()
+        .tls_backend_native()
+        .tls_info(true)
+        .build()
+        .expect("client builder")
+        .get("https://google.com")
+        .send()
+        .await
+        .expect("response");
+    let tls_info = resp
+        .extensions()
+        .get::<reqwest::tls::TlsInfo>()
+        .expect("tls info");
+    assert!(tls_info.peer_certificate().is_some());
+    assert!(tls_info.version().is_none());
+}
+
 #[tokio::test]
 async fn close_connection_after_idle_timeout() {
     let mut server = server::http(move |_| async move { http::Response::default() });
@@ -546,4 +651,99 @@ async fn error_has_url() {
     let u = "http://does.not.exist.local/ever";
     let err = reqwest::get(u).await.unwrap_err();
     assert_eq!(err.url().map(AsRef::as_ref), Some(u), "{err:?}");
+}
+
+#[tokio::test]
+async fn response_url_without_redirect() {
+    let server = server::http(move |_req| async { http::Response::new("Hello".into()) });
+
+    let url = format!("http://{}/path?q=1", server.addr());
+    let res = Client::new().get(&url).send().await.expect("Failed to get");
+    assert_eq!(res.url().as_str(), url);
+
+    let res = Client::new()
+        .get(format!("{url}#frag"))
+        .send()
+        .await
+        .expect("Failed to get");
+    assert_eq!(res.url().as_str(), url);
+}
+
+#[tokio::test]
+async fn http1_max_headers() {
+    // The server responds with 150 headers, well over hyper's default limit of 100.
+    let server = server::http(move |_req| async move {
+        let mut builder = http::Response::builder();
+        for i in 0..150 {
+            builder = builder.header(format!("x-custom-{i}"), "value");
+        }
+        builder.body("Hello".into()).unwrap()
+    });
+
+    let url = format!("http://{}/", server.addr());
+
+    // The default client uses hyper's 100-header limit and rejects the response.
+    reqwest::Client::new()
+        .get(&url)
+        .send()
+        .await
+        .expect_err("the default 100-header limit should reject a 150-header response");
+
+    // Raising the limit lets the same response through.
+    let res = reqwest::Client::builder()
+        .http1_max_headers(300)
+        .build()
+        .unwrap()
+        .get(&url)
+        .send()
+        .await
+        .expect("a raised http1_max_headers should accept the response");
+
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    assert_eq!(res.headers()["x-custom-0"], "value");
+    assert_eq!(res.headers()["x-custom-149"], "value");
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn response_before_streamed_body_is_sent() {
+    use tokio::io::AsyncReadExt;
+
+    // This server responds without reading the request body, then waits for
+    // the client to close the connection before letting the body produce
+    // any bytes. This covers the case where the response is received
+    // before the body is fully sent, e.g. an HTTP 412 for a failed
+    // `If-None-Match: *` precondition.
+    let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = server::low_level_with_response(move |_raw_request, client_socket| {
+        let closed_tx = closed_tx.clone();
+        Box::new(async move {
+            client_socket
+                .write_all(
+                    b"HTTP/1.1 412 Precondition Failed\r\n\
+                      Content-Length: 0\r\n\
+                      Connection: close\r\n\
+                      \r\n",
+                )
+                .await
+                .expect("response write_all failed");
+            client_socket.shutdown().await.expect("shutdown failed");
+            let _ = client_socket.read_to_end(&mut Vec::new()).await;
+            let _ = closed_tx.send(());
+        })
+    });
+
+    let body = reqwest::Body::wrap_stream(futures_util::stream::once(async move {
+        closed_rx.recv().await;
+        Ok::<_, std::convert::Infallible>(vec![b'x'; 16])
+    }));
+    let res = Client::new()
+        .put(format!("http://{}/object", server.addr()))
+        .header(CONTENT_LENGTH, 16)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), reqwest::StatusCode::PRECONDITION_FAILED);
 }

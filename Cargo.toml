@@ -1,6 +1,6 @@
 [package]
 name = "reqwest"
-version = "0.13.2"
+version = "0.13.6"
 description = "higher level HTTP client library"
 keywords = ["http", "request", "client"]
 categories = ["web-programming::http-client", "wasm"]
@@ -10,7 +10,7 @@ authors = ["Sean McArthur <sean@seanmonstar.com>"]
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 edition = "2021"
-rust-version = "1.64.0"
+rust-version = "1.85.0"
 autotests = true
 include = [
     "README.md",
@@ -67,7 +67,7 @@ json = ["dep:serde", "dep:serde_json"]
 
 multipart = ["dep:mime_guess", "dep:futures-util"]
 
-hickory-dns = ["dep:hickory-resolver", "dep:once_cell"]
+hickory-dns = ["dep:hickory-resolver"]
 
 stream = ["tokio/fs", "dep:futures-util", "dep:tokio-util", "dep:wasm-streams"]
 
@@ -95,7 +95,7 @@ __native-tls = ["dep:hyper-tls", "dep:native-tls-crate", "__tls", "dep:tokio-nat
 __native-tls-alpn = ["native-tls-crate?/alpn", "hyper-tls?/alpn"]
 
 [dependencies]
-base64 = "0.22"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 http = "1.1"
 url = "2.4"
 bytes = "1.2"
@@ -118,14 +118,14 @@ encoding_rs = { version = "0.8", optional = true }
 http-body = "1"
 http-body-util = "0.1.2"
 hyper = { version = "1.1", features = ["http1", "client"] }
-hyper-util = { version = "0.1.12", features = ["http1", "client", "client-legacy", "client-proxy", "tokio"] }
+hyper-util = { version = "0.1.23", features = ["http1", "client", "client-legacy", "client-proxy", "tokio"] }
 h2 = { version = "0.4", optional = true }
 log = "0.4.17"
 percent-encoding = "2.3"
 tokio = { version = "1.0", default-features = false, features = ["net", "time"] }
 tower = { version = "0.5.2", default-features = false, features = ["retry", "timeout", "util"] }
 tower-service = "0.3"
-tower-http = { version = "0.6.8", default-features = false, features = ["follow-redirect"] }
+tower-http = { version = "0.7.1", default-features = false, features = ["follow-redirect"] }
 pin-project-lite = "0.2.11"
 
 # Optional deps...
@@ -134,7 +134,7 @@ mime = { version = "0.3.16", optional = true }
 
 # native-tls
 hyper-tls = { version = "0.6", optional = true }
-native-tls-crate = { version = "0.2.10", optional = true, package = "native-tls" }
+native-tls-crate = { version = "0.2.16", optional = true, package = "native-tls" }
 tokio-native-tls = { version = "0.3.0", optional = true }
 
 # default rustls
@@ -151,19 +151,18 @@ cookie_store = { version = "0.22.0", optional = true }
 tokio-util = { version = "0.7.9", default-features = false, features = ["io"], optional = true }
 
 ## hickory-dns
-hickory-resolver = { version = "0.25", optional = true, features = ["tokio"] }
-once_cell = { version = "1.18", optional = true }
+hickory-resolver = { version = "0.26", optional = true, features = ["tokio"] }
 
 # HTTP/3 experimental support
-h3 = { version = "0.0.8", optional = true }
-h3-quinn = { version = "0.0.10", optional = true }
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
 quinn = { version = "0.11.1", default-features = false, features = ["runtime-tokio"], optional = true }
 futures-channel = { version = "0.3", optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dev-dependencies]
 env_logger = "0.10"
 hyper = { version = "1.1.0", default-features = false, features = ["http1", "http2", "client", "server"] }
-hyper-util = { version = "0.1.12", features = ["http1", "http2", "client", "client-legacy", "server-auto", "server-graceful", "tokio"] }
+hyper-util = { version = "0.1.23", features = ["http1", "http2", "client", "client-legacy", "server-auto", "server-graceful", "tokio"] }
 serde = { version = "1.0", features = ["derive"] }
 flate2 = "1.0.13"
 brotli_crate = { package = "brotli", version = "8" }
@@ -198,6 +197,7 @@ features = [
     "RequestCredentials",
     "File",
     "ReadableStream",
+    "ReferrerPolicy",
     "RequestCache"
 ]
 

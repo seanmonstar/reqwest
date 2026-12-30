@@ -72,6 +72,48 @@ async fn http_proxy_basic_auth() {
 }
 
 #[tokio::test]
+async fn http_proxy_does_not_use_later_proxy_basic_auth() {
+    http_proxy_does_not_use_later_proxy_headers(false).await;
+}
+
+#[tokio::test]
+async fn http_proxy_does_not_use_later_proxy_custom_headers() {
+    http_proxy_does_not_use_later_proxy_headers(true).await;
+}
+
+async fn http_proxy_does_not_use_later_proxy_headers(custom: bool) {
+    let url = "http://hyper.rs.local/prox";
+    let server = server::http(move |req| {
+        assert!(!req.headers().contains_key("proxy-authorization"));
+        assert!(!req.headers().contains_key("x-proxy-secret"));
+
+        async { http::Response::default() }
+    });
+
+    let later_proxy = reqwest::Proxy::http("http://unused.proxy.local").unwrap();
+    let later_proxy = if custom {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("proxy-authorization", "secret".parse().unwrap());
+        headers.insert("x-proxy-secret", "secret".parse().unwrap());
+        later_proxy.headers(headers)
+    } else {
+        later_proxy.basic_auth("Aladdin", "open sesame")
+    };
+
+    let res = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::http(format!("http://{}", server.addr())).unwrap())
+        .proxy(later_proxy)
+        .build()
+        .unwrap()
+        .get(url)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+}
+
+#[tokio::test]
 async fn http_proxy_basic_auth_parsed() {
     let url = "http://hyper.rs.local/prox";
     let server = server::http(move |req| {
@@ -296,12 +338,88 @@ async fn tunnel_detects_auth_required() {
         .await
         .unwrap_err();
 
+    assert!(
+        err.proxy_url().is_none(),
+        "the proxy accepted the connection"
+    );
     let err = support::error::inspect(err).pop().unwrap();
     assert!(
         err.contains("auth"),
         "proxy auth err expected, got: {:?}",
         err
     );
+}
+
+#[cfg(feature = "socks")]
+#[tokio::test]
+async fn socks_proxy_connect_error_includes_proxy_endpoint() {
+    // The SOCKS proxy listens on a closed port, so the TCP connect itself
+    // fails. The error should still identify the proxy endpoint, just like
+    // the HTTP proxy path does since #3144.
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("socks5://127.0.0.1:1").unwrap())
+        .build()
+        .unwrap();
+
+    let destination = "http://127.0.0.1:9/";
+    let err = client
+        .get(destination)
+        .send()
+        .await
+        .expect_err("connecting to the unreachable SOCKS proxy should fail");
+
+    assert!(err.is_connect(), "expected a connect error, got: {err:?}");
+    assert_eq!(err.url().unwrap().as_str(), destination);
+    assert_eq!(err.proxy_url().unwrap().as_str(), "socks5://127.0.0.1:1");
+
+    let causes = support::error::inspect(err);
+    let expected = [
+        "failed to connect to proxy (socks5://127.0.0.1:1)",
+        "error connecting to socks proxy",
+    ];
+    assert!(
+        causes.windows(expected.len()).any(|pair| pair == expected),
+        "{causes:?}"
+    );
+}
+
+#[cfg(feature = "socks")]
+#[tokio::test]
+async fn socks4_proxy_connect_error_includes_proxy_endpoint() {
+    // Same gap as above, through the SOCKS4 service instead of SOCKS5.
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("socks4://127.0.0.1:1").unwrap())
+        .build()
+        .unwrap();
+
+    let destination = "http://127.0.0.1:9/";
+    let err = client
+        .get(destination)
+        .send()
+        .await
+        .expect_err("connecting to the unreachable SOCKS proxy should fail");
+
+    assert!(err.is_connect(), "expected a connect error, got: {err:?}");
+    assert_eq!(err.proxy_url().unwrap().as_str(), "socks4://127.0.0.1:1");
+}
+
+#[cfg(feature = "socks")]
+#[tokio::test]
+async fn socks_proxy_connect_error_redacts_credentials() {
+    // Credentials in the proxy URL must not leak into the reported endpoint.
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("socks5://Aladdin:open%20sesame@127.0.0.1:1").unwrap())
+        .build()
+        .unwrap();
+
+    let destination = "http://127.0.0.1:9/";
+    let err = client
+        .get(destination)
+        .send()
+        .await
+        .expect_err("connecting to the unreachable SOCKS proxy should fail");
+
+    assert_eq!(err.proxy_url().unwrap().as_str(), "socks5://127.0.0.1:1");
 }
 
 #[cfg(feature = "__tls")]
