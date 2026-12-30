@@ -2069,13 +2069,10 @@ mod verbose {
 
     fn trace_enabled() -> bool {
         #[cfg(feature = "tracing")]
-        {
-            tracing::event_enabled!(tracing::Level::TRACE)
+        if tracing::event_enabled!(tracing::Level::TRACE) {
+            return true;
         }
-        #[cfg(not(feature = "tracing"))]
-        {
-            log::log_enabled!(log::Level::Trace)
-        }
+        log::log_enabled!(log::Level::Trace)
     }
 
     pub(super) const OFF: Wrapper = Wrapper(false);
