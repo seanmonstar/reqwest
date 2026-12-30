@@ -10,8 +10,8 @@ use std::task::{ready, Poll};
 use std::thread;
 use std::time::Duration;
 
+use crate::logging::{error, trace};
 use http::header::HeaderValue;
-use log::{error, trace};
 use tokio::sync::{mpsc, oneshot};
 use tower::Layer;
 use tower::Service;
@@ -423,10 +423,8 @@ impl ClientBuilder {
 
     /// Set whether connections should emit verbose logs.
     ///
-    /// Enabling this option will emit [log][] messages at the `TRACE` level
+    /// Enabling this option will emit messages at the `TRACE` level
     /// for read and write operations on connections.
-    ///
-    /// [log]: https://crates.io/crates/log
     pub fn connection_verbose(self, verbose: bool) -> ClientBuilder {
         self.with_inner(move |inner| inner.connection_verbose(verbose))
     }

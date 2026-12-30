@@ -73,6 +73,8 @@ stream = ["tokio/fs", "dep:futures-util", "dep:tokio-util", "dep:wasm-streams"]
 
 socks = []
 
+tracing = ["dep:tracing"]
+
 # Use the system's proxy configuration.
 system-proxy = ["hyper-util/client-proxy-system"]
 
@@ -121,6 +123,7 @@ hyper = { version = "1.1", features = ["http1", "client"] }
 hyper-util = { version = "0.1.23", features = ["http1", "client", "client-legacy", "client-proxy", "tokio"] }
 h2 = { version = "0.4", optional = true }
 log = "0.4.17"
+tracing = { version = "0.1.40", default-features = false, features = ["std", "log"], optional = true }
 percent-encoding = "2.3"
 tokio = { version = "1.0", default-features = false, features = ["net", "time"] }
 tower = { version = "0.5.2", default-features = false, features = ["retry", "timeout", "util"] }

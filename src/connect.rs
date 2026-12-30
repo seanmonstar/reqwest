@@ -30,6 +30,7 @@ use self::native_tls_conn::NativeTlsConn;
 use self::rustls_tls_conn::RustlsTlsConn;
 use crate::dns::DynResolver;
 use crate::error::{cast_to_internal_error, BoxError};
+use crate::logging as log;
 use crate::proxy::{Intercepted, Matcher as ProxyMatcher};
 use sealed::{Conn, Unnameable};
 
@@ -1983,7 +1984,7 @@ mod socks {
                 .map_err(SocksProxyError::SocksLocalResolve)?
                 .next();
             if let Some(new_target) = maybe_new_target {
-                log::trace!("socks local dns resolved {new_target:?}");
+                crate::logging::trace!("socks local dns resolved {new_target:?}");
                 // If the resolved IP is IPv6, wrap it in brackets for URI formatting
                 let ip = new_target.ip();
                 if ip.is_ipv6() {
@@ -2067,6 +2068,14 @@ mod verbose {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
+    fn trace_enabled() -> bool {
+        #[cfg(feature = "tracing")]
+        if tracing::event_enabled!(tracing::Level::TRACE) {
+            return true;
+        }
+        log::log_enabled!(log::Level::Trace)
+    }
+
     pub(super) const OFF: Wrapper = Wrapper(false);
 
     #[derive(Clone, Copy)]
@@ -2074,7 +2083,7 @@ mod verbose {
 
     impl Wrapper {
         pub(super) fn wrap<T: super::AsyncConnWithInfo>(&self, conn: T) -> super::BoxConn {
-            if self.0 && log::log_enabled!(log::Level::Trace) {
+            if self.0 && trace_enabled() {
                 Box::new(Verbose {
                     // truncate is fine
                     id: crate::util::fast_random() as u32,
@@ -2109,7 +2118,11 @@ mod verbose {
             let mut vbuf = hyper::rt::ReadBuf::uninit(unsafe { buf.as_mut() });
             match Pin::new(&mut self.inner).poll_read(cx, vbuf.unfilled()) {
                 Poll::Ready(Ok(())) => {
-                    log::trace!("{:08x} read: {:?}", self.id, Escape::new(vbuf.filled()));
+                    crate::logging::trace!(
+                        "{:08x} read: {:?}",
+                        self.id,
+                        Escape::new(vbuf.filled())
+                    );
                     let len = vbuf.filled().len();
                     // SAFETY: The two cursors were for the same buffer. What was
                     // filled in one is safe in the other.
@@ -2132,7 +2145,7 @@ mod verbose {
         ) -> Poll<Result<usize, std::io::Error>> {
             match Pin::new(&mut self.inner).poll_write(cx, buf) {
                 Poll::Ready(Ok(n)) => {
-                    log::trace!("{:08x} write: {:?}", self.id, Escape::new(&buf[..n]));
+                    crate::logging::trace!("{:08x} write: {:?}", self.id, Escape::new(&buf[..n]));
                     Poll::Ready(Ok(n))
                 }
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -2147,7 +2160,7 @@ mod verbose {
         ) -> Poll<Result<usize, io::Error>> {
             match Pin::new(&mut self.inner).poll_write_vectored(cx, bufs) {
                 Poll::Ready(Ok(nwritten)) => {
-                    log::trace!(
+                    crate::logging::trace!(
                         "{:08x} write (vectored): {:?}",
                         self.id,
                         Vectored { bufs, nwritten }

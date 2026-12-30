@@ -13,12 +13,12 @@ where
     enter();
 
     let deadline = timeout.and_then(|d| {
-        log::trace!("wait at most {d:?}");
+        crate::logging::trace!("wait at most {d:?}");
 
         let deadline = Instant::now().checked_add(d);
 
         if deadline.is_none() {
-            log::warn!("timeout {d:?} overflows system clock, disabling timeout");
+            crate::logging::warn!("timeout {d:?} overflows system clock, disabling timeout");
         }
 
         // Overflow means the deadline is effectively infinite, so None (no timeout) is correct.
@@ -43,18 +43,18 @@ where
         if let Some(deadline) = deadline {
             let now = Instant::now();
             if now >= deadline {
-                log::trace!("wait timeout exceeded");
+                crate::logging::trace!("wait timeout exceeded");
                 return Err(Waited::TimedOut(crate::error::TimedOut));
             }
 
-            log::trace!(
+            crate::logging::trace!(
                 "({:?}) park timeout {:?}",
                 thread::current().id(),
                 deadline - now
             );
             thread::park_timeout(deadline - now);
         } else {
-            log::trace!("({:?}) park without timeout", thread::current().id());
+            crate::logging::trace!("({:?}) park without timeout", thread::current().id());
             thread::park();
         }
     }
