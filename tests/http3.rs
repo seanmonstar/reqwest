@@ -442,6 +442,43 @@ async fn http3_test_h3_stop_sending_before_response_internal_error() {
     ));
 }
 
+#[tokio::test]
+async fn http3_retry_connection_timeout() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    for (method, expected) in [(http::Method::GET, 2), (http::Method::POST, 1)] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let server = server::Http3::new().build(move |_| {
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                // The server received the first request but never responded.
+                if first {
+                    std::future::pending::<()>().await;
+                }
+                http::Response::default()
+            }
+        });
+        let client = reqwest::Client::builder()
+            .http3_prior_knowledge()
+            .danger_accept_invalid_certs(true)
+            .http3_max_idle_timeout(Duration::from_millis(200))
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let result = client
+            .request(method, format!("https://{}/", server.addr()))
+            .version(http::Version::HTTP_3)
+            .send()
+            .await;
+
+        assert_eq!(attempts.load(Ordering::SeqCst), expected);
+        assert_eq!(result.is_ok(), expected == 2, "{result:?}");
+    }
+}
+
 #[cfg(feature = "http3")]
 #[tokio::test]
 async fn http3_test_reconnection() {
@@ -455,6 +492,7 @@ async fn http3_test_reconnection() {
     let url = format!("https://{}/", addr);
     let client = reqwest::Client::builder()
         .http3_prior_knowledge()
+        .retry(reqwest::retry::never())
         .danger_accept_invalid_certs(true)
         .http3_max_idle_timeout(std::time::Duration::from_millis(20))
         .build()
