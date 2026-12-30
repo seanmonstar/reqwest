@@ -88,6 +88,49 @@ async fn retries_do_not_apply_out_of_scope() {
 
 #[cfg(feature = "http2")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_classifier_can_retry_protocol_nacks() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server = server::http_with_config(
+        {
+            let attempts = attempts.clone();
+            move |_| {
+                let n = attempts.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if n == 0 {
+                        Err(h2::Error::from(h2::Reason::REFUSED_STREAM))
+                    } else {
+                        Ok(http::Response::default())
+                    }
+                }
+            }
+        },
+        |_| {},
+    );
+
+    let retries = reqwest::retry::for_host(server.addr().ip().to_string()).classify_fn(|req_rep| {
+        if req_rep.is_protocol_nack() {
+            req_rep.retryable()
+        } else {
+            req_rep.success()
+        }
+    });
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .http2_prior_knowledge()
+        .retry(retries)
+        .build()
+        .unwrap()
+        .get(format!("http://{}", server.addr()))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), 200);
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_retries_have_a_limit() {
     let _ = env_logger::try_init();
 

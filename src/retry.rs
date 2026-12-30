@@ -170,6 +170,9 @@ impl Builder {
     /// ```rust
     /// # fn with_builder(builder: reqwest::retry::Builder) -> reqwest::retry::Builder {
     /// builder.classify_fn(|req_rep| {
+    ///     if req_rep.is_protocol_nack() {
+    ///         return req_rep.retryable();
+    ///     }
     ///     match (req_rep.method(), req_rep.status()) {
     ///         (&http::Method::GET, Some(http::StatusCode::SERVICE_UNAVAILABLE)) => {
     ///             req_rep.retryable()
@@ -435,7 +438,10 @@ mod classify {
             Action::Success
         }
 
-        fn is_protocol_nack(&self) -> bool {
+        /// The [default retry behavior](crate::retry#defaults) of a `Client` is to
+        /// only retry requests where an error or low-level protocol NACK is
+        /// encountered that is known to be safe to retry.
+        pub fn is_protocol_nack(&self) -> bool {
             self.1
                 .as_ref()
                 .err()
