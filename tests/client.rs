@@ -747,3 +747,49 @@ async fn response_before_streamed_body_is_sent() {
 
     assert_eq!(res.status(), reqwest::StatusCode::PRECONDITION_FAILED);
 }
+
+#[cfg(feature = "tracing")]
+#[tokio::test]
+async fn verbose_connection_emits_tracing_events() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tracing::{span, Event, Level, Metadata, Subscriber};
+
+    struct Capture(Arc<AtomicBool>);
+
+    impl Subscriber for Capture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target() == "reqwest::connect::verbose" && *metadata.level() == Level::TRACE
+        }
+
+        fn event(&self, event: &Event<'_>) {
+            if self.enabled(event.metadata()) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    let captured = Arc::new(AtomicBool::new(false));
+    let _guard = tracing::subscriber::set_default(Capture(captured.clone()));
+    let server = server::http(|_| async { http::Response::default() });
+    Client::builder()
+        .no_proxy()
+        .connection_verbose(true)
+        .build()
+        .unwrap()
+        .get(format!("http://{}", server.addr()))
+        .send()
+        .await
+        .unwrap();
+
+    assert!(captured.load(Ordering::Relaxed));
+}

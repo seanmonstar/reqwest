@@ -211,6 +211,7 @@
 //! - **multipart**: Provides functionality for multipart forms.
 //! - **stream**: Adds support for `futures::Stream`.
 //! - **socks**: Provides SOCKS5 proxy support.
+//! - **tracing**: [`log`](https://docs.rs/log) → [`tracing`](https://docs.rs/tracing).
 //! - **hickory-dns**: Enables a hickory-dns async resolver instead of default
 //!   threadpool using `getaddrinfo`.
 //! - **system-proxy** *(enabled by default)*: Use Windows and macOS system
@@ -354,6 +355,13 @@ if_hyper! {
     #[cfg(test)]
     #[macro_use]
     extern crate doc_comment;
+
+    #[cfg(not(feature = "tracing"))]
+    use log as logging;
+    #[cfg(feature = "tracing")]
+    use log as _;
+    #[cfg(feature = "tracing")]
+    use tracing as logging;
 
     #[cfg(test)]
     doctest!("../README.md");

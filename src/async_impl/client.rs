@@ -1533,10 +1533,8 @@ impl ClientBuilder {
 
     /// Set whether connections should emit verbose logs.
     ///
-    /// Enabling this option will emit [log][] messages at the `TRACE` level
+    /// Enabling this option will emit messages at the `TRACE` level
     /// for read and write operations on connections.
-    ///
-    /// [log]: https://crates.io/crates/log
     pub fn connection_verbose(mut self, verbose: bool) -> ClientBuilder {
         self.config.connection_verbose = verbose;
         self

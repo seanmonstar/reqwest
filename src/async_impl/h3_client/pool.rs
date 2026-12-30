@@ -11,13 +11,13 @@ use tokio::time::Instant;
 
 use crate::async_impl::body::ResponseBody;
 use crate::error::{BoxError, Error, Kind};
+use crate::logging::{error, trace};
 use crate::Body;
 use bytes::Buf;
 use h3::client::SendRequest;
 use h3_quinn::{Connection, OpenStreams};
 use http::uri::{Authority, Scheme};
 use http::{Request, Response, Uri};
-use log::{error, trace};
 
 pub(super) type Key = (Scheme, Authority);
 

@@ -231,19 +231,19 @@ impl<B> tower::retry::Policy<Req, http::Response<B>, crate::Error> for Policy {
     ) -> Option<Self::Future> {
         match self.classifier.classify(req, result) {
             classify::Action::Success => {
-                log::trace!("shouldn't retry!");
+                crate::logging::trace!("shouldn't retry!");
                 if let Some(ref budget) = self.budget {
                     budget.deposit();
                 }
                 None
             }
             classify::Action::Retryable => {
-                log::trace!("could retry!");
+                crate::logging::trace!("could retry!");
                 if self.budget.as_ref().map(|b| b.withdraw()).unwrap_or(true) {
                     self.retry_cnt += 1;
                     Some(std::future::ready(()))
                 } else {
-                    log::debug!("retryable but could not withdraw from budget");
+                    crate::logging::debug!("retryable but could not withdraw from budget");
                     None
                 }
             }
@@ -255,7 +255,7 @@ impl<B> tower::retry::Policy<Req, http::Response<B>, crate::Error> for Policy {
             return None;
         }
         if self.retry_cnt >= self.max_retries_per_request {
-            log::trace!("max_retries_per_request hit");
+            crate::logging::trace!("max_retries_per_request hit");
             return None;
         }
         let body = req.body().try_clone()?;
@@ -292,7 +292,7 @@ fn is_retryable_error(err: &crate::Error) -> bool {
     #[cfg(feature = "http3")]
     if let Some(cause) = err.source() {
         if let Some(err) = cause.downcast_ref::<h3::error::ConnectionError>() {
-            log::trace!("determining if HTTP/3 error {err} can be retried");
+            crate::logging::trace!("determining if HTTP/3 error {err} can be retried");
             // TODO: Does h3 provide an API for checking the error?
             return err.to_string().as_str() == "timeout";
         }
@@ -358,7 +358,7 @@ mod scope {
                 Self::Unscoped => true,
                 Self::Dyn(s) => s.applies_to(req),
             };
-            log::trace!("retry in scope: {ret}");
+            crate::logging::trace!("retry in scope: {ret}");
             ret
         }
     }

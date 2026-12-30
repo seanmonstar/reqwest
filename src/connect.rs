@@ -782,7 +782,7 @@ impl ConnectorService {
     }
 
     async fn connect_via_proxy(self, dst: Uri, proxy: Intercepted) -> Result<Conn, BoxError> {
-        log::debug!("proxy({proxy:?}) intercepts '{:?}'", dst.host());
+        crate::logging::debug!("proxy({proxy:?}) intercepts '{:?}'", dst.host());
 
         #[cfg(feature = "socks")]
         match proxy.uri().scheme_str().ok_or("proxy scheme expected")? {
@@ -803,7 +803,7 @@ impl ConnectorService {
             #[cfg(feature = "__native-tls")]
             Inner::NativeTls(http, tls) => {
                 if dst.scheme() == Some(&Scheme::HTTPS) {
-                    log::trace!("tunneling HTTPS over proxy");
+                    crate::logging::trace!("tunneling HTTPS over proxy");
                     let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
                     let inner =
                         hyper_tls::HttpsConnector::from((http.clone(), tls_connector.clone()))
@@ -854,7 +854,7 @@ impl ConnectorService {
                     use std::convert::TryFrom;
                     use tokio_rustls::TlsConnector as RustlsConnector;
 
-                    log::trace!("tunneling HTTPS over proxy");
+                    crate::logging::trace!("tunneling HTTPS over proxy");
                     let http = http.clone();
                     let inner = hyper_rustls::HttpsConnector::from((http, tls_proxy.clone()))
                         .map_err(move |original_err| proxy_connect_error(&proxy_dst, original_err));
@@ -988,7 +988,7 @@ impl Service<Uri> for ConnectorService {
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
-        log::debug!("starting new connection '{:?}'", dst.host());
+        crate::logging::debug!("starting new connection '{:?}'", dst.host());
         let timeout = self.simple_timeout;
 
         // Local transports (UDS, Windows Named Pipes) skip proxies
@@ -1983,7 +1983,7 @@ mod socks {
                 .map_err(SocksProxyError::SocksLocalResolve)?
                 .next();
             if let Some(new_target) = maybe_new_target {
-                log::trace!("socks local dns resolved {new_target:?}");
+                crate::logging::trace!("socks local dns resolved {new_target:?}");
                 // If the resolved IP is IPv6, wrap it in brackets for URI formatting
                 let ip = new_target.ip();
                 if ip.is_ipv6() {
@@ -2067,6 +2067,17 @@ mod verbose {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
+    fn trace_enabled() -> bool {
+        #[cfg(feature = "tracing")]
+        {
+            tracing::event_enabled!(tracing::Level::TRACE)
+        }
+        #[cfg(not(feature = "tracing"))]
+        {
+            log::log_enabled!(log::Level::Trace)
+        }
+    }
+
     pub(super) const OFF: Wrapper = Wrapper(false);
 
     #[derive(Clone, Copy)]
@@ -2074,7 +2085,7 @@ mod verbose {
 
     impl Wrapper {
         pub(super) fn wrap<T: super::AsyncConnWithInfo>(&self, conn: T) -> super::BoxConn {
-            if self.0 && log::log_enabled!(log::Level::Trace) {
+            if self.0 && trace_enabled() {
                 Box::new(Verbose {
                     // truncate is fine
                     id: crate::util::fast_random() as u32,
@@ -2109,7 +2120,11 @@ mod verbose {
             let mut vbuf = hyper::rt::ReadBuf::uninit(unsafe { buf.as_mut() });
             match Pin::new(&mut self.inner).poll_read(cx, vbuf.unfilled()) {
                 Poll::Ready(Ok(())) => {
-                    log::trace!("{:08x} read: {:?}", self.id, Escape::new(vbuf.filled()));
+                    crate::logging::trace!(
+                        "{:08x} read: {:?}",
+                        self.id,
+                        Escape::new(vbuf.filled())
+                    );
                     let len = vbuf.filled().len();
                     // SAFETY: The two cursors were for the same buffer. What was
                     // filled in one is safe in the other.
@@ -2132,7 +2147,7 @@ mod verbose {
         ) -> Poll<Result<usize, std::io::Error>> {
             match Pin::new(&mut self.inner).poll_write(cx, buf) {
                 Poll::Ready(Ok(n)) => {
-                    log::trace!("{:08x} write: {:?}", self.id, Escape::new(&buf[..n]));
+                    crate::logging::trace!("{:08x} write: {:?}", self.id, Escape::new(&buf[..n]));
                     Poll::Ready(Ok(n))
                 }
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -2147,7 +2162,7 @@ mod verbose {
         ) -> Poll<Result<usize, io::Error>> {
             match Pin::new(&mut self.inner).poll_write_vectored(cx, bufs) {
                 Poll::Ready(Ok(nwritten)) => {
-                    log::trace!(
+                    crate::logging::trace!(
                         "{:08x} write (vectored): {:?}",
                         self.id,
                         Vectored { bufs, nwritten }
