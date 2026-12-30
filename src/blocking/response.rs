@@ -22,7 +22,7 @@ use crate::{async_impl, StatusCode, Url, Version};
 /// A Response to a submitted `Request`.
 pub struct Response {
     inner: async_impl::Response,
-    body: Option<Pin<Box<dyn futures_util::io::AsyncRead + Send + Sync>>>,
+    body: Option<Pin<Box<dyn tokio::io::AsyncRead + Send + Sync>>>,
     timeout: Option<Duration>,
     _thread_handle: KeepCoreThreadAlive,
 }
@@ -414,19 +414,18 @@ impl Response {
 
     // private
 
-    fn body_mut(&mut self) -> Pin<&mut dyn futures_util::io::AsyncRead> {
+    fn body_mut(&mut self) -> Pin<&mut dyn tokio::io::AsyncRead> {
         if self.body.is_none() {
             let body = mem::replace(
                 self.inner.body_mut(),
                 async_impl::body::boxed(http_body_util::Empty::new()),
             );
 
-            self.body = Some(Box::pin(
+            self.body = Some(Box::pin(tokio_util::io::StreamReader::new(
                 async_impl::body::Body::wrap(body)
                     .into_data_stream()
-                    .map_err(crate::error::Error::into_io)
-                    .into_async_read(),
-            ));
+                    .map_err(crate::error::Error::into_io),
+            )));
         }
         self.body.as_mut().expect("body was init").as_mut()
     }
@@ -434,7 +433,7 @@ impl Response {
 
 impl Read for Response {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        use futures_util::io::AsyncReadExt;
+        use tokio::io::AsyncReadExt;
 
         let timeout = self.timeout;
         wait::timeout(self.body_mut().read(buf), timeout).map_err(|e| match e {

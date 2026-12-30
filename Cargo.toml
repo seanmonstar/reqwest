@@ -50,7 +50,7 @@ native-tls-no-alpn = ["__native-tls"]
 native-tls-vendored = ["__native-tls", "native-tls-crate?/vendored", "__native-tls-alpn"]
 native-tls-vendored-no-alpn = ["__native-tls", "native-tls-crate?/vendored"]
 
-blocking = ["dep:futures-channel", "futures-channel?/sink", "dep:futures-util", "futures-util?/io", "futures-util?/sink", "tokio/sync"]
+blocking = ["dep:futures-channel", "futures-channel?/sink", "dep:futures-util", "futures-util?/sink", "tokio/sync", "tokio/io-util", "dep:tokio-util"]
 
 charset = ["dep:encoding_rs", "dep:mime"]
 
