@@ -493,6 +493,13 @@ async fn test_allowed_methods() {
 }
 
 #[test]
+#[cfg(any(feature = "query", feature = "form", feature = "json"))]
+fn url_supports_serde() {
+    fn assert_serde<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+    assert_serde::<reqwest::Url>();
+}
+
+#[test]
 #[cfg(feature = "json")]
 fn add_json_default_content_type_if_not_set_manually() {
     let mut map = HashMap::new();

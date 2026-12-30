@@ -61,9 +61,9 @@ brotli = ["tower-http/decompression-br"]
 zstd = ["tower-http/decompression-zstd"]
 deflate = ["tower-http/decompression-deflate"]
 
-query = ["dep:serde", "dep:serde_urlencoded"]
-form = ["dep:serde", "dep:serde_urlencoded"]
-json = ["dep:serde", "dep:serde_json"]
+query = ["dep:serde", "dep:serde_urlencoded", "url/serde"]
+form = ["dep:serde", "dep:serde_urlencoded", "url/serde"]
+json = ["dep:serde", "dep:serde_json", "url/serde"]
 
 multipart = ["dep:mime_guess", "dep:futures-util"]
 
