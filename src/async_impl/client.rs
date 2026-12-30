@@ -16,7 +16,7 @@ use super::Body;
 use crate::async_impl::h3_client::connect::{H3ClientConfig, H3Connector};
 #[cfg(feature = "http3")]
 use crate::async_impl::h3_client::H3Client;
-use crate::config::{RequestConfig, TotalTimeout};
+use crate::config::{ConnectTimeout, RequestConfig, TotalTimeout};
 #[cfg(unix)]
 use crate::connect::uds::UnixSocketProvider;
 #[cfg(target_os = "windows")]
@@ -2785,6 +2785,7 @@ impl Client {
                 total_timeout,
                 read_timeout_fut,
                 read_timeout: self.inner.read_timeout,
+                connect_timeout: RequestConfig::<ConnectTimeout>::get(&extensions).copied(),
             })),
         }
     }
@@ -3143,6 +3144,7 @@ pin_project! {
         #[pin]
         read_timeout_fut: Option<Pin<Box<Sleep>>>,
         read_timeout: Option<Duration>,
+        connect_timeout: Option<Duration>,
     }
 }
 
@@ -3212,15 +3214,20 @@ impl Future for PendingRequest {
             }
         }
 
+        let connect_timeout = self.connect_timeout;
         let res = match self.as_mut().in_flight().get_mut() {
-            ResponseFuture::Default(r) => match ready!(Pin::new(r).poll(cx)) {
+            ResponseFuture::Default(r) => match ready!(crate::connect::REQUEST_CONNECT_TIMEOUT
+                .sync_scope(connect_timeout, || Pin::new(r).poll(cx)))
+            {
                 Err(e) => {
                     return Poll::Ready(Err(e.if_no_url(|| self.url.clone())));
                 }
                 Ok(res) => res.map(super::body::boxed),
             },
             #[cfg(feature = "http3")]
-            ResponseFuture::H3(r) => match ready!(Pin::new(r).poll(cx)) {
+            ResponseFuture::H3(r) => match ready!(crate::connect::REQUEST_CONNECT_TIMEOUT
+                .sync_scope(connect_timeout, || Pin::new(r).poll(cx)))
+            {
                 Err(e) => {
                     return Poll::Ready(Err(crate::error::request(e).with_url(self.url.clone())));
                 }

@@ -88,6 +88,76 @@ async fn connect_timeout() {
     assert!(err.is_connect() && err.is_timeout());
 }
 
+struct PendingResolver;
+
+impl reqwest::dns::Resolve for PendingResolver {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn request_connect_timeout() {
+    let client = reqwest::Client::builder()
+        .dns_resolver(std::sync::Arc::new(PendingResolver))
+        .connect_timeout(Duration::from_secs(5))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let err = client
+        .get("http://pending.invalid/")
+        .connect_timeout(Duration::from_millis(50))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .unwrap_err();
+
+    assert!(err.is_connect() && err.is_timeout());
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+fn blocking_request_connect_timeout() {
+    let client = reqwest::blocking::Client::builder()
+        .dns_resolver(std::sync::Arc::new(PendingResolver))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let err = client
+        .get("http://pending.invalid/")
+        .connect_timeout(Duration::from_millis(50))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .unwrap_err();
+
+    assert!(err.is_connect() && err.is_timeout());
+}
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn http3_request_connect_timeout() {
+    let client = reqwest::Client::builder()
+        .http3_prior_knowledge()
+        .dns_resolver(std::sync::Arc::new(PendingResolver))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let request = client
+        .get("https://pending.invalid/")
+        .version(http::Version::HTTP_3)
+        .connect_timeout(Duration::from_millis(50))
+        .send();
+
+    let err = tokio::time::timeout(Duration::from_secs(2), request)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(err.is_timeout());
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn connect_many_timeout_succeeds() {

@@ -64,10 +64,10 @@ impl H3Client {
         key: Key,
         req: Request<Body>,
     ) -> Result<Response<ResponseBody>, Error> {
-        let mut pooled = match self.get_pooled_client(key).await {
-            Ok(client) => client,
-            Err(e) => return Err(error::request(e)),
-        };
+        let timeout = crate::connect::request_connect_timeout();
+        let mut pooled = crate::connect::with_timeout(self.get_pooled_client(key), timeout)
+            .await
+            .map_err(error::request)?;
         pooled
             .send_request(req)
             .await

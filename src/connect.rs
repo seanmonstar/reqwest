@@ -10,10 +10,10 @@ use hyper_util::rt::TokioIo;
 #[cfg(feature = "__native-tls")]
 use native_tls_crate::{TlsConnector, TlsConnectorBuilder};
 use pin_project_lite::pin_project;
-use tower::util::{BoxCloneSyncServiceLayer, MapRequestLayer};
+use tower::util::BoxCloneSyncServiceLayer;
 #[cfg(feature = "__tls")]
 use tower::ServiceExt;
-use tower::{timeout::TimeoutLayer, util::BoxCloneSyncService, ServiceBuilder};
+use tower::{util::BoxCloneSyncService, ServiceBuilder};
 use tower_service::Service;
 
 use std::future::Future;
@@ -35,13 +35,21 @@ use sealed::{Conn, Unnameable};
 
 pub(crate) type HttpConnector = hyper_util::client::legacy::connect::HttpConnector<DynResolver>;
 
+tokio::task_local! {
+    pub(crate) static REQUEST_CONNECT_TIMEOUT: Option<Duration>;
+}
+
+pub(crate) fn request_connect_timeout() -> Option<Duration> {
+    REQUEST_CONNECT_TIMEOUT.try_with(|t| *t).ok().flatten()
+}
+
 #[derive(Clone)]
 pub(crate) enum Connector {
     // base service, with or without an embedded timeout
-    Simple(ConnectorService),
+    Simple(ConnectorService, Option<Duration>),
     // at least one custom layer along with maybe an outer timeout layer
     // from `builder.connect_timeout()`
-    WithLayers(BoxCloneSyncService<Unnameable, Conn, BoxError>),
+    WithLayers(BoxedConnectorService, Option<Duration>),
 }
 
 impl Service<Uri> for Connector {
@@ -51,15 +59,25 @@ impl Service<Uri> for Connector {
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         match self {
-            Connector::Simple(service) => service.poll_ready(cx),
-            Connector::WithLayers(service) => service.poll_ready(cx),
+            Connector::Simple(..) => Poll::Ready(Ok(())),
+            Connector::WithLayers(service, _) => service.poll_ready(cx),
         }
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
+        let request_timeout = request_connect_timeout();
+        let request = Unnameable(dst, request_timeout);
         match self {
-            Connector::Simple(service) => service.call(dst),
-            Connector::WithLayers(service) => service.call(Unnameable(dst)),
+            Connector::Simple(service, default) => {
+                service.connect(request, request_timeout.or(*default))
+            }
+            Connector::WithLayers(service, default) => {
+                let fut = service.call(request);
+                match request_timeout.or(*default) {
+                    Some(timeout) => Box::pin(with_timeout(fut, Some(timeout))),
+                    None => fut,
+                }
+            }
         }
     }
 }
@@ -92,7 +110,7 @@ impl ConnectorBuilder {
     pub(crate) fn build(self, layers: Vec<BoxedConnectorLayer>) -> Connector
 where {
         // construct the inner tower service
-        let mut base_service = ConnectorService {
+        let base_service = ConnectorService {
             inner: self.inner,
             proxies: self.proxies,
             verbose: self.verbose,
@@ -102,7 +120,6 @@ where {
             tls_info: self.tls_info,
             #[cfg(feature = "__tls")]
             user_agent: self.user_agent,
-            simple_timeout: None,
             #[cfg(feature = "socks")]
             resolver: self.resolver.unwrap_or_else(DynResolver::gai),
             #[cfg(unix)]
@@ -113,49 +130,21 @@ where {
 
         if layers.is_empty() {
             // we have no user-provided layers, only use concrete types
-            base_service.simple_timeout = self.timeout;
-            return Connector::Simple(base_service);
+            return Connector::Simple(base_service, self.timeout);
         }
 
-        // otherwise we have user provided layers
-        // so we need type erasure all the way through
-        // as well as mapping the unnameable type of the layers back to Uri for the inner service
-        let unnameable_service = ServiceBuilder::new()
-            .layer(MapRequestLayer::new(|request: Unnameable| request.0))
-            .service(base_service);
-        let mut service = BoxCloneSyncService::new(unnameable_service);
+        let mut service = BoxCloneSyncService::new(tower::service_fn(move |request| {
+            base_service.connect(request, None)
+        }));
 
         for layer in layers {
             service = ServiceBuilder::new().layer(layer).service(service);
         }
 
-        // now we handle the concrete stuff - any `connect_timeout`,
-        // plus a final map_err layer we can use to cast default tower layer
-        // errors to internal errors
-        match self.timeout {
-            Some(timeout) => {
-                let service = ServiceBuilder::new()
-                    .layer(TimeoutLayer::new(timeout))
-                    .service(service);
-                let service = ServiceBuilder::new()
-                    .map_err(|error: BoxError| cast_to_internal_error(error))
-                    .service(service);
-                let service = BoxCloneSyncService::new(service);
-
-                Connector::WithLayers(service)
-            }
-            None => {
-                // no timeout, but still map err
-                // no named timeout layer but we still map errors since
-                // we might have user-provided timeout layer
-                let service = ServiceBuilder::new().service(service);
-                let service = ServiceBuilder::new()
-                    .map_err(|error: BoxError| cast_to_internal_error(error))
-                    .service(service);
-                let service = BoxCloneSyncService::new(service);
-                Connector::WithLayers(service)
-            }
-        }
+        let service = ServiceBuilder::new()
+            .map_err(|error: BoxError| cast_to_internal_error(error))
+            .service(service);
+        Connector::WithLayers(BoxCloneSyncService::new(service), self.timeout)
     }
 
     #[cfg(not(feature = "__tls"))]
@@ -487,11 +476,6 @@ pub(crate) struct ConnectorService {
     inner: Inner,
     proxies: Arc<Vec<ProxyMatcher>>,
     verbose: verbose::Wrapper,
-    /// When there is a single timeout layer and no other layers,
-    /// we embed it directly inside our base Service::call().
-    /// This lets us avoid an extra `Box::pin` indirection layer
-    /// since `tokio::time::Timeout` is `Unpin`
-    simple_timeout: Option<Duration>,
     #[cfg(feature = "__tls")]
     nodelay: bool,
     #[cfg(feature = "__tls")]
@@ -522,7 +506,6 @@ enum Inner {
 }
 
 impl Inner {
-    #[cfg(feature = "socks")]
     fn get_http_connector(&mut self) -> &mut crate::connect::HttpConnector {
         match self {
             #[cfg(feature = "__native-tls")]
@@ -963,7 +946,7 @@ fn proxy_error_omits_password_suffix_after_unescaped_at() {
     );
 }
 
-async fn with_timeout<T, F>(f: F, timeout: Option<Duration>) -> Result<T, BoxError>
+pub(crate) async fn with_timeout<T, F>(f: F, timeout: Option<Duration>) -> Result<T, BoxError>
 where
     F: Future<Output = Result<T, BoxError>>,
 {
@@ -978,24 +961,26 @@ where
     }
 }
 
-impl Service<Uri> for ConnectorService {
-    type Response = Conn;
-    type Error = BoxError;
-    type Future = Connecting;
-
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, dst: Uri) -> Self::Future {
+impl ConnectorService {
+    fn connect(
+        &self,
+        Unnameable(dst, request_timeout): Unnameable,
+        timeout: Option<Duration>,
+    ) -> Connecting {
         log::debug!("starting new connection '{:?}'", dst.host());
-        let timeout = self.simple_timeout;
+        let mut connector = self.clone();
+        if request_timeout.is_some() {
+            connector
+                .inner
+                .get_http_connector()
+                .set_connect_timeout(request_timeout);
+        }
 
         // Local transports (UDS, Windows Named Pipes) skip proxies
         #[cfg(any(unix, target_os = "windows"))]
         if self.should_use_local_transport() {
             return Box::pin(with_timeout(
-                self.clone().connect_local_transport(dst),
+                connector.connect_local_transport(dst),
                 timeout,
             ));
         }
@@ -1003,14 +988,14 @@ impl Service<Uri> for ConnectorService {
         for prox in self.proxies.iter() {
             if let Some(intercepted) = prox.intercept(&dst) {
                 return Box::pin(with_timeout(
-                    self.clone().connect_via_proxy(dst, intercepted),
+                    connector.connect_via_proxy(dst, intercepted),
                     timeout,
                 ));
             }
         }
 
         Box::pin(with_timeout(
-            self.clone().connect_with_maybe_proxy(dst, false),
+            connector.connect_with_maybe_proxy(dst, false),
             timeout,
         ))
     }
@@ -1397,7 +1382,7 @@ type BoxConn = Box<dyn AsyncConnWithInfo>;
 pub(crate) mod sealed {
     use super::*;
     #[derive(Debug)]
-    pub struct Unnameable(pub(super) Uri);
+    pub struct Unnameable(pub(super) Uri, pub(super) Option<Duration>);
 
     pin_project! {
         /// Note: the `is_proxy` member means *is plain text HTTP proxy*.
