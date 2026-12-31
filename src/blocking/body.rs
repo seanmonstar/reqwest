@@ -12,6 +12,8 @@ use futures_channel::mpsc;
 
 use crate::async_impl;
 
+const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
+
 /// The body of a `Request`.
 ///
 /// In most cases, this is not needed directly, as the
@@ -59,7 +61,7 @@ impl Body {
     /// ```
     pub fn new<R: Read + Send + 'static>(reader: R) -> Body {
         Body {
-            kind: Kind::Reader(Box::from(reader), None),
+            kind: Kind::Reader(Box::from(reader), None, DEFAULT_CHUNK_SIZE),
         }
     }
 
@@ -79,15 +81,42 @@ impl Body {
     /// ```
     pub fn sized<R: Read + Send + 'static>(reader: R, len: u64) -> Body {
         Body {
-            kind: Kind::Reader(Box::from(reader), Some(len)),
+            kind: Kind::Reader(Box::from(reader), Some(len), DEFAULT_CHUNK_SIZE),
         }
+    }
+
+    /// Set how many bytes are read from the reader at a time.
+    ///
+    /// Each chunk is handed to the client's runtime thread, so larger chunks
+    /// speed up large uploads, and smaller ones use less memory.
+    ///
+    /// This has no effect on a body that is already buffered in memory. A size
+    /// of 0 is treated as 1.
+    ///
+    /// Default is 64 KiB.
+    ///
+    /// ```rust
+    /// # use std::fs::File;
+    /// # use reqwest::blocking::Body;
+    /// # fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// let file = File::open("a_large_file.txt")?;
+    /// let body = Body::from(file).chunk_size(1024 * 1024);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn chunk_size(mut self, size: usize) -> Body {
+        if let Kind::Reader(_, _, ref mut chunk_size) = self.kind {
+            // Reading into an empty buffer would look like the end of the body.
+            *chunk_size = size.max(1);
+        }
+        self
     }
 
     /// Returns the body as a byte slice if the body is already buffered in
     /// memory. For streamed requests this method returns `None`.
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self.kind {
-            Kind::Reader(_, _) => None,
+            Kind::Reader(..) => None,
             Kind::Bytes(ref bytes) => Some(bytes.as_ref()),
         }
     }
@@ -100,7 +129,7 @@ impl Body {
     /// and may cause your program to run out of memory.
     pub fn buffer(&mut self) -> Result<&[u8], crate::Error> {
         match self.kind {
-            Kind::Reader(ref mut reader, maybe_len) => {
+            Kind::Reader(ref mut reader, maybe_len, _) => {
                 let mut bytes = if let Some(len) = maybe_len {
                     Vec::with_capacity(len as usize)
                 } else {
@@ -117,7 +146,7 @@ impl Body {
     #[cfg(feature = "multipart")]
     pub(crate) fn len(&self) -> Option<u64> {
         match self.kind {
-            Kind::Reader(_, len) => len,
+            Kind::Reader(_, len, _) => len,
             Kind::Bytes(ref bytes) => Some(bytes.len() as u64),
         }
     }
@@ -125,17 +154,18 @@ impl Body {
     #[cfg(feature = "multipart")]
     pub(crate) fn into_reader(self) -> Reader {
         match self.kind {
-            Kind::Reader(r, _) => Reader::Reader(r),
+            Kind::Reader(r, ..) => Reader::Reader(r),
             Kind::Bytes(b) => Reader::Bytes(Cursor::new(b)),
         }
     }
 
     pub(crate) fn into_async(self) -> (Option<Sender>, async_impl::Body, Option<u64>) {
         match self.kind {
-            Kind::Reader(read, len) => {
+            Kind::Reader(read, len, chunk_size) => {
                 let (tx, rx) = mpsc::channel(0);
                 let tx = Sender {
                     body: (read, len),
+                    chunk_size,
                     tx,
                 };
                 (Some(tx), async_impl::Body::stream(rx), len)
@@ -153,7 +183,7 @@ impl Body {
 }
 
 enum Kind {
-    Reader(Box<dyn Read + Send>, Option<u64>),
+    Reader(Box<dyn Read + Send>, Option<u64>, usize),
     Bytes(Bytes),
 }
 
@@ -203,7 +233,7 @@ impl From<File> for Body {
     fn from(f: File) -> Body {
         let len = f.metadata().map(|m| m.len()).ok();
         Body {
-            kind: Kind::Reader(Box::new(f), len),
+            kind: Kind::Reader(Box::new(f), len, DEFAULT_CHUNK_SIZE),
         }
     }
 }
@@ -219,7 +249,7 @@ impl From<Bytes> for Body {
 impl fmt::Debug for Kind {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
-            Kind::Reader(_, ref v) => f
+            Kind::Reader(_, ref v, _) => f
                 .debug_struct("Reader")
                 .field("length", &DebugLength(v))
                 .finish(),
@@ -257,6 +287,7 @@ impl Read for Reader {
 
 pub(crate) struct Sender {
     body: (Box<dyn Read + Send>, Option<u64>),
+    chunk_size: usize,
     tx: mpsc::Sender<Result<Bytes, Abort>>,
 }
 
@@ -289,7 +320,8 @@ async fn send_future(sender: Sender) -> Result<(), BodySendError> {
     use std::cmp;
 
     let con_len = sender.body.1;
-    let cap = cmp::min(sender.body.1.unwrap_or(8192), 8192);
+    let chunk_size = sender.chunk_size;
+    let cap = cmp::min(con_len.unwrap_or(u64::MAX), chunk_size as u64);
     let mut written = 0;
     let mut buf = BytesMut::zeroed(cap as usize);
     buf.clear();
@@ -318,7 +350,7 @@ async fn send_future(sender: Sender) -> Result<(), BodySendError> {
         // fact is that there is actually no remaining data to read.
         if buf.is_empty() {
             if buf.capacity() == buf.len() {
-                buf.reserve(8192);
+                buf.reserve(chunk_size);
                 // zero out the reserved memory
                 let uninit = buf.spare_capacity_mut();
                 let uninit_len = uninit.len();
@@ -377,7 +409,7 @@ impl Sender {
 pub(crate) fn read_to_string(mut body: Body) -> io::Result<String> {
     let mut s = String::new();
     match body.kind {
-        Kind::Reader(ref mut reader, _) => reader.read_to_string(&mut s),
+        Kind::Reader(ref mut reader, ..) => reader.read_to_string(&mut s),
         Kind::Bytes(ref mut bytes) => (&**bytes).read_to_string(&mut s),
     }
     .map(|_| s)
