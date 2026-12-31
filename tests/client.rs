@@ -747,3 +747,58 @@ async fn response_before_streamed_body_is_sent() {
 
     assert_eq!(res.status(), reqwest::StatusCode::PRECONDITION_FAILED);
 }
+
+#[tokio::test]
+async fn default_headers_preserve_multiple_values() {
+    let server = server::http(move |req| async move {
+        if req.uri() == "/defaults" {
+            let vals: Vec<&str> = req
+                .headers()
+                .get_all("x-multi")
+                .iter()
+                .map(|v| v.to_str().unwrap())
+                .collect();
+            assert_eq!(vals, vec!["first", "second"]);
+        } else if req.uri() == "/override" {
+            let vals: Vec<&str> = req
+                .headers()
+                .get_all("x-multi")
+                .iter()
+                .map(|v| v.to_str().unwrap())
+                .collect();
+            assert_eq!(vals, vec!["request-only"]);
+        } else {
+            panic!("unexpected uri: {}", req.uri());
+        }
+        http::Response::default()
+    });
+
+    let mut initial = http::HeaderMap::new();
+    initial.append("x-multi", http::HeaderValue::from_static("stale"));
+
+    let mut defaults = http::HeaderMap::new();
+    defaults.append("x-multi", http::HeaderValue::from_static("first"));
+    defaults.append("x-multi", http::HeaderValue::from_static("second"));
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .default_headers(initial)
+        .default_headers(defaults)
+        .build()
+        .unwrap();
+
+    let res = client
+        .get(format!("http://{}/defaults", server.addr()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+
+    let res = client
+        .get(format!("http://{}/override", server.addr()))
+        .header("x-multi", "request-only")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+}

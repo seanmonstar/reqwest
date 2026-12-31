@@ -76,6 +76,20 @@ pub(crate) fn replace_headers(dst: &mut HeaderMap, src: HeaderMap) {
     }
 }
 
+pub(crate) fn insert_default_headers(dst: &mut HeaderMap, defaults: &HeaderMap) {
+    for key in defaults.keys() {
+        if let Entry::Vacant(entry) = dst.entry(key) {
+            let mut values = defaults.get_all(key).iter();
+            if let Some(first) = values.next() {
+                let mut occupied = entry.insert_entry(first.clone());
+                for value in values {
+                    occupied.append(value.clone());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "cookies")]
 #[cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))]
 pub(crate) fn add_cookie_header(
