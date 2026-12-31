@@ -1,3 +1,5 @@
+#[cfg(feature = "charset")]
+use std::borrow::Cow;
 use std::fmt;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -169,8 +171,20 @@ impl Response {
         #[cfg(not(feature = "charset"))]
         {
             let full = self.bytes().await?;
-            let text = String::from_utf8_lossy(&full);
-            Ok(text.into_owned())
+            Ok(String::from_utf8(full.into()).unwrap_or_else(|e| {
+                let (valid, rest) = e.as_bytes().split_at(e.utf8_error().valid_up_to());
+                // SAFETY: `from_utf8` already checked everything before `valid_up_to`.
+                let valid = unsafe { std::str::from_utf8_unchecked(valid) };
+                let mut text = String::with_capacity(e.as_bytes().len());
+                text.push_str(valid);
+                for chunk in rest.utf8_chunks() {
+                    text.push_str(chunk.valid());
+                    if !chunk.invalid().is_empty() {
+                        text.push(char::REPLACEMENT_CHARACTER);
+                    }
+                }
+                text
+            }))
         }
     }
 
@@ -220,7 +234,13 @@ impl Response {
         let full = self.bytes().await?;
 
         let (text, _, _) = encoding.decode(&full);
-        Ok(text.into_owned())
+        match text {
+            Cow::Owned(text) => Ok(text),
+            Cow::Borrowed(text) if std::ptr::eq(text.as_bytes(), &full[..]) => {
+                Ok(unsafe { String::from_utf8_unchecked(full.into()) })
+            }
+            Cow::Borrowed(text) => Ok(text.to_owned()),
+        }
     }
 
     /// Try to deserialize the response body as JSON.
