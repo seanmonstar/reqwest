@@ -511,8 +511,13 @@ const PATH_ENCODE_SET: &AsciiSet = &FRAGMENT_ENCODE_SET.add(b'#').add(b'?').add(
 const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &PATH_ENCODE_SET.add(b'/').add(b'%');
 
 // Only escape these in unquoted name* values so they don't trigger
-// extended encoding for names that can stay quoted.
-const EXTENDED_NAME_DELIMITERS: &AsciiSet = &percent_encoding::CONTROLS.add(b';').add(b'\\');
+// extended encoding for names that can stay quoted. The apostrophe must be
+// escaped too: it is the charset/language delimiter in an RFC 8187
+// ext-value (`utf-8''...`), so a raw one makes the value unparseable.
+const EXTENDED_NAME_DELIMITERS: &AsciiSet = &percent_encoding::CONTROLS
+    .add(b';')
+    .add(b'\\')
+    .add(b'\'');
 
 // https://tools.ietf.org/html/rfc8187#section-3.2.1
 const ATTR_CHAR_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -756,7 +761,7 @@ mod tests {
 
         assert_eq!(
             PercentEncoding::PathSegment.encode_headers(name, &field.meta),
-            &b"Content-Disposition: form-data; name*=utf-8''start%25'%22%0D%0A%C3%9Fend"[..]
+            &b"Content-Disposition: form-data; name*=utf-8''start%25%27%22%0D%0A%C3%9Fend"[..]
         );
 
         assert_eq!(
