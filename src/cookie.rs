@@ -157,16 +157,39 @@ impl Jar {
     pub fn add_cookie_str(&self, cookie: &str, url: &url::Url) {
         let cookies = cookie_crate::Cookie::parse(cookie)
             .ok()
+            .and_then(|cookie| enforce_public_suffix(cookie, url))
             .map(|c| c.into_owned())
             .into_iter();
         self.0.write().unwrap().store_response_cookies(cookies, url);
     }
 }
 
+fn enforce_public_suffix<'a>(
+    mut cookie: cookie_crate::Cookie<'a>,
+    url: &url::Url,
+) -> Option<cookie_crate::Cookie<'a>> {
+    if let Some(domain) = cookie.domain() {
+        let domain = domain.trim_matches('.');
+        if let Ok(url::Host::Domain(domain)) = url::Host::parse(domain) {
+            if psl::suffix_str(&domain) == Some(domain.as_str()) {
+                if url.host_str() != Some(domain.as_str()) {
+                    return None;
+                }
+                cookie.unset_domain();
+            }
+        }
+    }
+    Some(cookie)
+}
+
 impl CookieStore for Jar {
     fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, url: &url::Url) {
-        let iter =
-            cookie_headers.filter_map(|val| Cookie::parse(val).map(|c| c.0.into_owned()).ok());
+        let iter = cookie_headers.filter_map(|val| {
+            Cookie::parse(val)
+                .ok()
+                .and_then(|cookie| enforce_public_suffix(cookie.0, url))
+                .map(|cookie| cookie.into_owned())
+        });
 
         self.0.write().unwrap().store_response_cookies(iter, url);
     }
