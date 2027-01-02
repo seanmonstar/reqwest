@@ -7,15 +7,16 @@ use h3_quinn::{Connection, OpenStreams};
 use http::Uri;
 use hyper_util::client::legacy::connect::dns::Name;
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{ClientConfig, Endpoint, TransportConfig};
+use quinn::{ClientConfig, Endpoint, TransportConfig, ZeroRttAccepted};
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-type H3Connection = (
+pub(crate) type H3Connection = (
     h3::client::Connection<Connection, Bytes>,
     SendRequest<OpenStreams, Bytes>,
+    Option<ZeroRttAccepted>,
 );
 
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
@@ -46,6 +47,9 @@ pub(crate) struct H3ClientConfig {
     ///
     /// [`Builder`]: https://docs.rs/h3/latest/h3/client/struct.Builder.html#method.send_grease
     pub(crate) send_grease: Option<bool>,
+
+    /// Whether TLS 1.3 early data (0-RTT) is enabled for this client.
+    pub(crate) enable_early_data: bool,
 }
 
 impl Default for H3ClientConfig {
@@ -53,6 +57,7 @@ impl Default for H3ClientConfig {
         Self {
             max_field_section_size: None,
             send_grease: None,
+            enable_early_data: false,
         }
     }
 }
@@ -71,8 +76,9 @@ impl H3Connector {
         tls: rustls::ClientConfig,
         local_addr: Option<IpAddr>,
         transport_config: TransportConfig,
-        client_config: H3ClientConfig,
+        mut client_config: H3ClientConfig,
     ) -> Result<H3Connector, BoxError> {
+        client_config.enable_early_data = tls.enable_early_data;
         let quic_client_config = Arc::new(QuicClientConfig::try_from(tls)?);
         let mut config = ClientConfig::new(quic_client_config);
         // FIXME: Replace this when there is a setter.
@@ -95,7 +101,7 @@ impl H3Connector {
         })
     }
 
-    pub async fn connect(&mut self, dest: Uri) -> Result<H3Connection, BoxError> {
+    pub async fn connect(&mut self, dest: Uri, allow_0rtt: bool) -> Result<H3Connection, BoxError> {
         let host = dest
             .host()
             .ok_or("destination must have a host")?
@@ -115,13 +121,14 @@ impl H3Connector {
             addrs.collect()
         };
 
-        self.remote_connect(addrs, host).await
+        self.remote_connect(addrs, host, allow_0rtt).await
     }
 
     async fn remote_connect(
         &mut self,
         addrs: Vec<SocketAddr>,
         server_name: &str,
+        allow_0rtt: bool,
     ) -> Result<H3Connection, BoxError> {
         if addrs.is_empty() {
             return Err("no addresses to connect to".into());
@@ -144,6 +151,7 @@ impl H3Connector {
                 &ipv4_addrs,
                 server_name,
                 &self.client_config,
+                allow_0rtt,
             )
             .await;
         }
@@ -153,6 +161,7 @@ impl H3Connector {
                 &ipv6_addrs,
                 server_name,
                 &self.client_config,
+                allow_0rtt,
             )
             .await;
         }
@@ -166,13 +175,20 @@ impl H3Connector {
                 &ipv6_addrs,
                 server_name,
                 &client_config,
+                allow_0rtt,
             )
             .await
             {
                 Ok(conn) => Ok(conn),
                 Err(_) => {
-                    Self::try_addresses_static(&endpoint, &ipv4_addrs, server_name, &client_config)
-                        .await
+                    Self::try_addresses_static(
+                        &endpoint,
+                        &ipv4_addrs,
+                        server_name,
+                        &client_config,
+                        allow_0rtt,
+                    )
+                    .await
                 }
             };
         }
@@ -183,8 +199,26 @@ impl H3Connector {
             &ipv4_addrs,
             server_name,
             &client_config,
+            allow_0rtt,
         )
         .await
+    }
+
+    async fn build_h3_connection(
+        new_conn: quinn::Connection,
+        client_config: &H3ClientConfig,
+        zero_rtt_accepted: Option<ZeroRttAccepted>,
+    ) -> Result<H3Connection, BoxError> {
+        let quinn_conn = Connection::new(new_conn);
+        let mut h3_client_builder = h3::client::builder();
+        if let Some(max_field_section_size) = client_config.max_field_section_size {
+            h3_client_builder.max_field_section_size(max_field_section_size);
+        }
+        if let Some(send_grease) = client_config.send_grease {
+            h3_client_builder.send_grease(send_grease);
+        }
+        let (driver, tx) = h3_client_builder.build(quinn_conn).await?;
+        Ok((driver, tx, zero_rtt_accepted))
     }
 
     async fn try_addresses_static(
@@ -192,27 +226,42 @@ impl H3Connector {
         addrs: &[SocketAddr],
         server_name: &str,
         client_config: &H3ClientConfig,
+        allow_0rtt: bool,
     ) -> Result<H3Connection, BoxError> {
         let mut last_err: Option<BoxError> = None;
 
         for addr in addrs {
             match endpoint.connect(*addr, server_name) {
-                Ok(connecting) => match connecting.await {
-                    Ok(new_conn) => {
-                        let quinn_conn = Connection::new(new_conn);
-                        let mut h3_client_builder = h3::client::builder();
-                        if let Some(max_field_section_size) = client_config.max_field_section_size {
-                            h3_client_builder.max_field_section_size(max_field_section_size);
+                Ok(connecting) => {
+                    let conn_res = if allow_0rtt && client_config.enable_early_data {
+                        match connecting.into_0rtt() {
+                            Ok((new_conn, zero_rtt_accepted)) => {
+                                return Self::build_h3_connection(
+                                    new_conn,
+                                    client_config,
+                                    Some(zero_rtt_accepted),
+                                )
+                                .await;
+                            }
+                            Err(connecting) => connecting.await.map(|c| (c, None)),
                         }
-                        if let Some(send_grease) = client_config.send_grease {
-                            h3_client_builder.send_grease(send_grease);
+                    } else {
+                        connecting.await.map(|c| (c, None))
+                    };
+                    match conn_res {
+                        Ok((new_conn, zero_rtt_accepted)) => {
+                            return Self::build_h3_connection(
+                                new_conn,
+                                client_config,
+                                zero_rtt_accepted,
+                            )
+                            .await;
                         }
-                        return Ok(h3_client_builder.build(quinn_conn).await?);
+                        Err(e) => {
+                            last_err = Some(Box::new(e) as BoxError);
+                        }
                     }
-                    Err(e) => {
-                        last_err = Some(Box::new(e) as BoxError);
-                    }
-                },
+                }
                 Err(e) => {
                     last_err = Some(Box::new(e) as BoxError);
                 }
@@ -228,9 +277,15 @@ impl H3Connector {
         ipv4_addrs: &[SocketAddr],
         server_name: &str,
         client_config: &H3ClientConfig,
+        allow_0rtt: bool,
     ) -> Result<H3Connection, BoxError> {
-        let ipv6_connect =
-            Self::try_addresses_static(endpoint, ipv6_addrs, server_name, client_config);
+        let ipv6_connect = Self::try_addresses_static(
+            endpoint,
+            ipv6_addrs,
+            server_name,
+            client_config,
+            allow_0rtt,
+        );
         tokio::pin!(ipv6_connect);
 
         let delay = tokio::time::sleep(HAPPY_EYEBALLS_DELAY);
@@ -241,15 +296,27 @@ impl H3Connector {
                 return match result {
                     Ok(conn) => Ok(conn),
                     Err(_) => {
-                        Self::try_addresses_static(endpoint, ipv4_addrs, server_name, client_config).await
+                        Self::try_addresses_static(
+                            endpoint,
+                            ipv4_addrs,
+                            server_name,
+                            client_config,
+                            allow_0rtt,
+                        )
+                        .await
                     }
                 };
             }
             _ = &mut delay => {}
         }
 
-        let ipv4_connect =
-            Self::try_addresses_static(endpoint, ipv4_addrs, server_name, client_config);
+        let ipv4_connect = Self::try_addresses_static(
+            endpoint,
+            ipv4_addrs,
+            server_name,
+            client_config,
+            allow_0rtt,
+        );
         tokio::pin!(ipv4_connect);
 
         let wait_for_ipv6 = tokio::select! {
